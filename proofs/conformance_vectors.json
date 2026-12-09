@@ -1,0 +1,215 @@
+{
+  "schema_version": "1.0",
+  "lean_version": "4.20.0",
+  "numeric_vectors": [
+    {
+      "name": "i128_min_vs_max_default_cap",
+      "policy_cap": "0",
+      "candidate_tolerance": "170141183460469231731687303715884105727",
+      "ground_truth": "-170141183460469231731687303715884105728",
+      "reported": "170141183460469231731687303715884105727",
+      "expected_abs_diff": "340282366920938463463374607431768211455",
+      "expected_effective_tolerance": "0",
+      "expected_mismatch": true
+    },
+    {
+      "name": "i128_max_vs_min_negative_cap",
+      "policy_cap": "-50",
+      "candidate_tolerance": "999",
+      "ground_truth": "170141183460469231731687303715884105727",
+      "reported": "-170141183460469231731687303715884105728",
+      "expected_abs_diff": "340282366920938463463374607431768211455",
+      "expected_effective_tolerance": "0",
+      "expected_mismatch": true
+    },
+    {
+      "name": "i128_min_exact_match",
+      "policy_cap": "0",
+      "candidate_tolerance": "-10",
+      "ground_truth": "-170141183460469231731687303715884105728",
+      "reported": "-170141183460469231731687303715884105728",
+      "expected_abs_diff": "0",
+      "expected_effective_tolerance": "0",
+      "expected_mismatch": false
+    },
+    {
+      "name": "candidate_tol_clamped_to_policy_cap",
+      "policy_cap": "10",
+      "candidate_tolerance": "1000",
+      "ground_truth": "100",
+      "reported": "111",
+      "expected_abs_diff": "11",
+      "expected_effective_tolerance": "10",
+      "expected_mismatch": true
+    },
+    {
+      "name": "within_policy_cap_tolerance",
+      "policy_cap": "10",
+      "candidate_tolerance": "1000",
+      "ground_truth": "100",
+      "reported": "110",
+      "expected_abs_diff": "10",
+      "expected_effective_tolerance": "10",
+      "expected_mismatch": false
+    },
+    {
+      "name": "candidate_tol_below_policy_cap",
+      "policy_cap": "100",
+      "candidate_tolerance": "5",
+      "ground_truth": "1000",
+      "reported": "1006",
+      "expected_abs_diff": "6",
+      "expected_effective_tolerance": "5",
+      "expected_mismatch": true
+    },
+    {
+      "name": "negative_candidate_tol_clamped_zero",
+      "policy_cap": "50",
+      "candidate_tolerance": "-5",
+      "ground_truth": "42",
+      "reported": "43",
+      "expected_abs_diff": "1",
+      "expected_effective_tolerance": "0",
+      "expected_mismatch": true
+    }
+  ],
+  "verdict_join_vectors": [
+    {
+      "lhs": "NOTHING_TO_SEE_HERE",
+      "rhs": "NOTHING_TO_SEE_HERE",
+      "expected_join": "NOTHING_TO_SEE_HERE"
+    },
+    {
+      "lhs": "NOTHING_TO_SEE_HERE",
+      "rhs": "SUSPICIOUS_EYEBROW_RAISE",
+      "expected_join": "SUSPICIOUS_EYEBROW_RAISE"
+    },
+    {
+      "lhs": "NOTHING_TO_SEE_HERE",
+      "rhs": "BRASS_WHISTLE_ANDON",
+      "expected_join": "BRASS_WHISTLE_ANDON"
+    },
+    {
+      "lhs": "SUSPICIOUS_EYEBROW_RAISE",
+      "rhs": "NOTHING_TO_SEE_HERE",
+      "expected_join": "SUSPICIOUS_EYEBROW_RAISE"
+    },
+    {
+      "lhs": "SUSPICIOUS_EYEBROW_RAISE",
+      "rhs": "SUSPICIOUS_EYEBROW_RAISE",
+      "expected_join": "SUSPICIOUS_EYEBROW_RAISE"
+    },
+    {
+      "lhs": "SUSPICIOUS_EYEBROW_RAISE",
+      "rhs": "BRASS_WHISTLE_ANDON",
+      "expected_join": "BRASS_WHISTLE_ANDON"
+    },
+    {
+      "lhs": "BRASS_WHISTLE_ANDON",
+      "rhs": "NOTHING_TO_SEE_HERE",
+      "expected_join": "BRASS_WHISTLE_ANDON"
+    },
+    {
+      "lhs": "BRASS_WHISTLE_ANDON",
+      "rhs": "SUSPICIOUS_EYEBROW_RAISE",
+      "expected_join": "BRASS_WHISTLE_ANDON"
+    },
+    {
+      "lhs": "BRASS_WHISTLE_ANDON",
+      "rhs": "BRASS_WHISTLE_ANDON",
+      "expected_join": "BRASS_WHISTLE_ANDON"
+    }
+  ],
+  "decisions_bridge_vectors": [
+    {
+      "name": "clean_literal_no_advisory",
+      "literal_verdict": "NOTHING_TO_SEE_HERE",
+      "has_canary_hit": false,
+      "advisory_bps": null,
+      "threshold_bps": 7000,
+      "expected_verdict": "NOTHING_TO_SEE_HERE",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "clean_literal_zero_advisory",
+      "literal_verdict": "NOTHING_TO_SEE_HERE",
+      "has_canary_hit": false,
+      "advisory_bps": 0,
+      "threshold_bps": 7000,
+      "expected_verdict": "NOTHING_TO_SEE_HERE",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "clean_literal_below_threshold",
+      "literal_verdict": "NOTHING_TO_SEE_HERE",
+      "has_canary_hit": false,
+      "advisory_bps": 6999,
+      "threshold_bps": 7000,
+      "expected_verdict": "NOTHING_TO_SEE_HERE",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "clean_literal_at_threshold",
+      "literal_verdict": "NOTHING_TO_SEE_HERE",
+      "has_canary_hit": false,
+      "advisory_bps": 7000,
+      "threshold_bps": 7000,
+      "expected_verdict": "SUSPICIOUS_EYEBROW_RAISE",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "clean_literal_max_advisory_capped_at_eyebrow",
+      "literal_verdict": "NOTHING_TO_SEE_HERE",
+      "has_canary_hit": false,
+      "advisory_bps": 10000,
+      "threshold_bps": 7000,
+      "expected_verdict": "SUSPICIOUS_EYEBROW_RAISE",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "eyebrow_literal_zero_advisory_no_downgrade",
+      "literal_verdict": "SUSPICIOUS_EYEBROW_RAISE",
+      "has_canary_hit": false,
+      "advisory_bps": 0,
+      "threshold_bps": 7000,
+      "expected_verdict": "SUSPICIOUS_EYEBROW_RAISE",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "andon_literal_zero_advisory_no_downgrade",
+      "literal_verdict": "BRASS_WHISTLE_ANDON",
+      "has_canary_hit": false,
+      "advisory_bps": 0,
+      "threshold_bps": 7000,
+      "expected_verdict": "BRASS_WHISTLE_ANDON",
+      "expected_egress_blocked": false,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "canary_hit_zero_advisory_still_blocked",
+      "literal_verdict": "BRASS_WHISTLE_ANDON",
+      "has_canary_hit": true,
+      "advisory_bps": 0,
+      "threshold_bps": 7000,
+      "expected_verdict": "BRASS_WHISTLE_ANDON",
+      "expected_egress_blocked": true,
+      "expected_mutation_authority_disabled": true
+    },
+    {
+      "name": "canary_hit_max_advisory_still_blocked_readonly",
+      "literal_verdict": "BRASS_WHISTLE_ANDON",
+      "has_canary_hit": true,
+      "advisory_bps": 10000,
+      "threshold_bps": 7000,
+      "expected_verdict": "BRASS_WHISTLE_ANDON",
+      "expected_egress_blocked": true,
+      "expected_mutation_authority_disabled": true
+    }
+  ]
+}

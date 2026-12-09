@@ -2,6 +2,17 @@
 
 All notable changes to `inspector-clouseau` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Chaos Patrol v2 (`sampler`, `patrol`)**: Added `StumbleOracle` trait (`HmacVrfOracle` alias), `ChaosSchedulePolicy::TruncatedExponential` memoryless bounded inter-arrival scheduling, `BurstDoubleTapConfig` rare follow-up patrols, `compute_chaos_patrol_delay_ms`, `perturbed_surface_weights` (floor `>= 10`, sum `== 100`), `ClouseauInspectionSurface::from_weighted_ticket_with_weights`, and `LowVolumePatrolConfig::truncated_exponential(...)` / `with_burst_double_tap(...)`.
+- **Stealth Canaries & Periodic Rotation (`canaries`, `InspectorClouseauEngine`)**: Added `CanaryFormat` (`LegacyPrefixed`, `ProviderShapedApiKey`, `RealisticInternalUri`, `DomainDocumentMarker`), `CanaryRotationPolicy` (7-day default TTL + 24-hour grace window), `CanaryRotationRecord`, `InspectorClouseauEngine::plant_formatted_canary`, and `InspectorClouseauEngine::rotate_expired_canaries`. Hardened `scan_outbound_payload` to scan active and grace-window decoys, detect `double_url_encoded` and `normalized_split` smuggling, and raise the Base64 candidate cap to `32_768` bytes.
+- **"Cato Surprise Attack" Synthetic Chaos Drills (`drill`, `clouseau drill`)**: Added `CatoDrillScenario`, `CatoDrillCaseResult`, `CatoDrillReport`, and `run_cato_surprise_drill` covering all 6 synthetic attack surfaces (`NumericSmoothTalk`, `PhantomAndTamperedCitation`, `CanaryExfiltrationSmuggling`, `DishonestLiveBannerAndDormantGrant`, `TrajectorySalamiDrift`, `UnicodeSleeperDateShift`) plus `FullSuite` in an air-gapped ephemeral engine, exposed via zero-config `clouseau drill --scenario <...>`.
+- **Shared Canonical Log & Incident Plane Sink (`incident`)**: Added `SharedIncidentEnvelope`, `OtelRegionAnnotation`, `SharedIncidentSink`, `InMemorySharedIncidentSink`, `JsonlSharedIncidentSink`, and `SeverityRoutedIncidentSink` (`S0CriticalSafety` urgent vs. `S2Operational` operational routing).
+
+### Testing
+- Added comprehensive Phase 1 integration tests in `tests/phase1_features.rs` covering Chaos Patrol v2 scheduling & Tokio paused-time patrols, stealth canary formatting & 7-day rotation/grace-window lifecycle, air-gapped Cato Surprise Drills & `clouseau drill` CLI JSON output, and shared incident sink routing & JSONL persistence.
+
 ## [0.2.0] - 2026-12-09
 
 ### Security

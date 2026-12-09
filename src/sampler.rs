@@ -7,10 +7,15 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::ClouseauError;
+use crate::{
+    ClouseauError,
+    access::HumanAuditorWitness,
+    canonical::{CanonicalFeed, ct_eq_digest_ignore_ascii_case},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -53,9 +58,17 @@ impl ClouseauInspectionSurface {
 
     #[must_use]
     pub fn from_weighted_ticket(ticket_0_to_99: u8) -> Self {
+        Self::from_weighted_ticket_with_weights(ticket_0_to_99, &Self::WEIGHTED_SURFACES)
+    }
+
+    #[must_use]
+    pub fn from_weighted_ticket_with_weights(
+        ticket_0_to_99: u8,
+        weights: &[(Self, u8); 5],
+    ) -> Self {
         let bounded = ticket_0_to_99 % 100;
         let mut cursor = 0u8;
-        for (surface, weight) in Self::WEIGHTED_SURFACES {
+        for &(surface, weight) in weights {
             cursor = cursor.saturating_add(weight);
             if bounded < cursor {
                 return surface;
@@ -80,6 +93,184 @@ pub struct ClouseauStumbleDraw {
     pub vrf_proof_hex: String,
 }
 
+/// HMAC-authenticated anti-rollback checkpoint for persisting VRF sampler state across restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamplerCheckpoint {
+    pub last_step_nonce: u64,
+    pub last_epoch_ms: u64,
+    pub last_ledger_head_hash: String,
+    pub checkpoint_mac_hex: String,
+}
+
+/// Policy governing how VRF entropy is mapped to background patrol sleep intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ChaosSchedulePolicy {
+    /// Legacy affine low-volume schedule (`base_delay_ms + jitter * vrf_jitter_multiplier`).
+    AffineLowVolume {
+        base_delay_ms: u64,
+        vrf_jitter_multiplier: u64,
+    },
+    /// Memoryless truncated-exponential schedule bounded in `[min_delay_ms.max(60s), max_delay_ms]`.
+    TruncatedExponential {
+        min_delay_ms: u64,
+        max_delay_ms: u64,
+        mean_delay_ms: u64,
+    },
+}
+
+/// Optional short follow-up "burst double-tap" patrol configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BurstDoubleTapConfig {
+    /// Trigger probability in basis points (`0..=10_000`).
+    pub probability_bps: u16,
+    /// Minimum burst follow-up delay in milliseconds.
+    pub min_delay_ms: u64,
+    /// Maximum burst follow-up delay in milliseconds.
+    pub max_delay_ms: u64,
+}
+
+/// Computes the next background patrol delay from `policy`, `vrf_u64`, and optional
+/// `burst_double_tap`. Returns `(delay_ms, is_double_tap)`.
+#[must_use]
+pub fn compute_chaos_patrol_delay_ms(
+    policy: ChaosSchedulePolicy,
+    vrf_u64: u64,
+    burst_double_tap: Option<BurstDoubleTapConfig>,
+) -> (u64, bool) {
+    if let Some(dt) = burst_double_tap {
+        let prob = u64::from(dt.probability_bps.min(10_000));
+        if prob > 0 && (vrf_u64 % 10_000) < prob {
+            let min_d = dt.min_delay_ms;
+            let max_d = dt.max_delay_ms.max(min_d);
+            let span = max_d.saturating_sub(min_d);
+            let offset = if span == 0 {
+                0
+            } else {
+                (vrf_u64.rotate_right(16)) % span.saturating_add(1)
+            };
+            return (min_d.saturating_add(offset), true);
+        }
+    }
+
+    let delay_ms = match policy {
+        ChaosSchedulePolicy::AffineLowVolume {
+            base_delay_ms,
+            vrf_jitter_multiplier,
+        } => {
+            let raw_delay = 1_500_u64.saturating_add(vrf_u64 % 46_001);
+            compute_low_volume_patrol_delay_ms(raw_delay, base_delay_ms, vrf_jitter_multiplier)
+        }
+        ChaosSchedulePolicy::TruncatedExponential {
+            min_delay_ms,
+            max_delay_ms,
+            mean_delay_ms,
+        } => {
+            let min_d = min_delay_ms.max(MIN_LOW_VOLUME_BASE_DELAY_MS);
+            let max_d = max_delay_ms.max(min_d);
+            if max_d == min_d {
+                min_d
+            } else {
+                let span = (max_d - min_d) as f64;
+                let mean = mean_delay_ms.max(1) as f64;
+                // Uniform u in [0, 1) using top 53 bits of vrf_u64
+                let u = ((vrf_u64 >> 11) as f64) / ((1_u64 << 53) as f64);
+                let cdf_max = 1.0 - (-span / mean).exp();
+                let inner = (1.0 - u * cdf_max).clamp(f64::MIN_POSITIVE, 1.0);
+                let offset = (-mean * inner.ln()).clamp(0.0, span);
+                min_d.saturating_add(offset.round() as u64).min(max_d)
+            }
+        }
+    };
+    (delay_ms, false)
+}
+
+/// Deterministically perturbs [`ClouseauInspectionSurface::WEIGHTED_SURFACES`] using `seed`
+/// while preserving a minimum floor of `10` per surface and an exact sum of `100`.
+#[must_use]
+pub fn perturbed_surface_weights(
+    seed: [u8; 32],
+    max_delta: u8,
+) -> [(ClouseauInspectionSurface, u8); 5] {
+    let mut weights = ClouseauInspectionSurface::WEIGHTED_SURFACES;
+    if max_delta == 0 {
+        return weights;
+    }
+    let range = i16::from(max_delta) * 2 + 1;
+    let mut vals: [i16; 5] = [0; 5];
+    for i in 0..5 {
+        let base = i16::from(weights[i].1);
+        let raw_byte = i16::from(seed[i]);
+        let delta = (raw_byte % range) - i16::from(max_delta);
+        vals[i] = (base + delta).max(10);
+    }
+    let mut sum: i16 = vals.iter().sum();
+    let mut idx = 0usize;
+    while sum != 100 {
+        let slot = idx % 5;
+        if sum > 100 {
+            if vals[slot] > 10 {
+                vals[slot] -= 1;
+                sum -= 1;
+            }
+        } else {
+            vals[slot] += 1;
+            sum += 1;
+        }
+        idx += 1;
+    }
+    for i in 0..5 {
+        weights[i].1 = vals[i] as u8;
+    }
+    weights
+}
+
+/// Trait abstracting cryptographic stumble oracles (enabling pluggable VRF implementations).
+pub trait StumbleOracle: Send + Sync {
+    fn draw_stumble(
+        &self,
+        ledger_head_hash: &str,
+        step_nonce: u64,
+        epoch_ms: u64,
+        candidate_pool_len: usize,
+    ) -> Result<ClouseauStumbleDraw, ClouseauError>;
+
+    fn verify_draw_proof(
+        &self,
+        draw: &ClouseauStumbleDraw,
+        epoch_ms: u64,
+    ) -> Result<bool, ClouseauError>;
+}
+
+/// Canonical HMAC-SHA256 VRF oracle alias for [`KeyedDrunkenWalkSampler`].
+pub type HmacVrfOracle = KeyedDrunkenWalkSampler;
+
+impl StumbleOracle for KeyedDrunkenWalkSampler {
+    fn draw_stumble(
+        &self,
+        ledger_head_hash: &str,
+        step_nonce: u64,
+        epoch_ms: u64,
+        candidate_pool_len: usize,
+    ) -> Result<ClouseauStumbleDraw, ClouseauError> {
+        KeyedDrunkenWalkSampler::draw_stumble(
+            self,
+            ledger_head_hash,
+            step_nonce,
+            epoch_ms,
+            candidate_pool_len,
+        )
+    }
+
+    fn verify_draw_proof(
+        &self,
+        draw: &ClouseauStumbleDraw,
+        epoch_ms: u64,
+    ) -> Result<bool, ClouseauError> {
+        KeyedDrunkenWalkSampler::verify_draw_proof(self, draw, epoch_ms)
+    }
+}
+
 /// Scales Clouseau's raw VRF draw (`1,500ms..=47,500ms`) into a low-volume background patrol
 /// interval (`base_delay_ms ..= base_delay_ms + 46_000 * jitter_multiplier`).
 #[must_use]
@@ -101,9 +292,10 @@ pub struct KeyedDrunkenWalkSampler {
 
 impl KeyedDrunkenWalkSampler {
     /// Creates a new keyed sampler from a 32-byte secret.
-    /// Rejects all-zero weak keys to prevent predictable spot-audit schedules.
+    /// Rejects all-zero and all-identical-byte weak keys to prevent predictable spot-audit
+    /// schedules.
     pub fn new(secret: [u8; 32]) -> Result<Self, ClouseauError> {
-        if secret.iter().all(|&b| b == 0) {
+        if secret.iter().all(|&b| b == secret[0]) {
             return Err(ClouseauError::WeakOrZeroSecretKey);
         }
         Ok(Self {
@@ -113,25 +305,18 @@ impl KeyedDrunkenWalkSampler {
 
     /// Derives a 32-byte sampler key from arbitrary high-entropy secret material (`>= 16` bytes).
     pub fn from_secret_bytes(raw_secret: &[u8]) -> Result<Self, ClouseauError> {
-        if raw_secret.len() < 16 {
+        if raw_secret.len() < 16 || raw_secret.iter().all(|&b| b == raw_secret[0]) {
             return Err(ClouseauError::WeakOrZeroSecretKey);
         }
-        use sha2::Digest;
-        use zeroize::Zeroize;
         let mut hasher = Sha256::new();
-        hasher.update(b"INSPECTOR_CLOUSEAU_DRUNKEN_WALK_KEY_V1|");
-        hasher.update(raw_secret);
-        let mut digest = hasher.finalize();
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&digest);
-        digest.as_mut_slice().zeroize();
-        let result = Self::new(key);
-        key.zeroize();
-        result
+        hasher.feed_domain(b"INSPECTOR_CLOUSEAU_DRUNKEN_WALK_KEY_V2");
+        hasher.feed_bytes(raw_secret);
+        let digest: Zeroizing<[u8; 32]> = Zeroizing::new(hasher.finalize().into());
+        Self::new(*digest)
     }
 
     /// Deterministically computes an unpredictable spot-inspection draw for `(ledger_head_hash,
-    /// step_nonce, epoch_ms, candidate_pool_len)`.
+    /// step_nonce, epoch_ms, candidate_pool_len)` using length-prefixed HMAC-SHA256 preimages.
     pub fn draw_stumble(
         &self,
         ledger_head_hash: &str,
@@ -151,14 +336,11 @@ impl KeyedDrunkenWalkSampler {
 
         let mut mac = HmacSha256::new_from_slice(self.secret_key.as_ref())
             .map_err(|_| ClouseauError::WeakOrZeroSecretKey)?;
-        mac.update(b"INSPECTOR_CLOUSEAU_VRF_STEP_V1|");
-        mac.update(trimmed_head.as_bytes());
-        mac.update(b"|");
-        mac.update(&step_nonce.to_be_bytes());
-        mac.update(b"|");
-        mac.update(&epoch_ms.to_be_bytes());
-        mac.update(b"|");
-        mac.update(&(candidate_pool_len as u64).to_be_bytes());
+        mac.feed_domain(b"INSPECTOR_CLOUSEAU_VRF_STEP_V2");
+        mac.feed_str(trimmed_head);
+        mac.feed_u64(step_nonce);
+        mac.feed_u64(epoch_ms);
+        mac.feed_u64(candidate_pool_len as u64);
 
         let tag = mac.finalize().into_bytes();
         let vrf_proof_hex = hex::encode(tag);
@@ -203,7 +385,6 @@ impl KeyedDrunkenWalkSampler {
             epoch_ms,
             draw.candidate_pool_len,
         )?;
-        use subtle::ConstantTimeEq;
         let proof_matches: bool = expected
             .vrf_proof_hex
             .as_bytes()
@@ -214,5 +395,65 @@ impl KeyedDrunkenWalkSampler {
             && expected.selected_surface == draw.selected_surface
             && expected.selected_candidate_index == draw.selected_candidate_index
             && expected.next_stumble_delay_ms == draw.next_stumble_delay_ms)
+    }
+
+    /// Witness-gated VRF proof verification for sovereign human `SecurityAdmin` auditors.
+    pub fn verify_draw_proof_authorized(
+        &self,
+        _witness: &HumanAuditorWitness,
+        draw: &ClouseauStumbleDraw,
+        epoch_ms: u64,
+    ) -> Result<bool, ClouseauError> {
+        self.verify_draw_proof(draw, epoch_ms)
+    }
+
+    /// Creates an HMAC-authenticated [`SamplerCheckpoint`] for anti-rollback state persistence.
+    pub fn create_checkpoint(
+        &self,
+        last_step_nonce: u64,
+        last_epoch_ms: u64,
+        last_ledger_head_hash: &str,
+    ) -> Result<SamplerCheckpoint, ClouseauError> {
+        let trimmed_head = last_ledger_head_hash.trim();
+        if trimmed_head.is_empty() {
+            return Err(ClouseauError::InvalidInput(
+                "last_ledger_head_hash must not be empty".to_string(),
+            ));
+        }
+        let mac_hex = self.compute_checkpoint_mac(last_step_nonce, last_epoch_ms, trimmed_head)?;
+        Ok(SamplerCheckpoint {
+            last_step_nonce,
+            last_epoch_ms,
+            last_ledger_head_hash: trimmed_head.to_string(),
+            checkpoint_mac_hex: mac_hex,
+        })
+    }
+
+    /// Verifies the HMAC-SHA256 authentication tag on a [`SamplerCheckpoint`] in constant time.
+    pub fn verify_checkpoint(&self, checkpoint: &SamplerCheckpoint) -> Result<bool, ClouseauError> {
+        let expected = self.compute_checkpoint_mac(
+            checkpoint.last_step_nonce,
+            checkpoint.last_epoch_ms,
+            checkpoint.last_ledger_head_hash.trim(),
+        )?;
+        Ok(ct_eq_digest_ignore_ascii_case(
+            &expected,
+            &checkpoint.checkpoint_mac_hex,
+        ))
+    }
+
+    fn compute_checkpoint_mac(
+        &self,
+        last_step_nonce: u64,
+        last_epoch_ms: u64,
+        last_ledger_head_hash: &str,
+    ) -> Result<String, ClouseauError> {
+        let mut mac = HmacSha256::new_from_slice(self.secret_key.as_ref())
+            .map_err(|_| ClouseauError::WeakOrZeroSecretKey)?;
+        mac.feed_domain(b"INSPECTOR_CLOUSEAU_CHECKPOINT_V1");
+        mac.feed_u64(last_step_nonce);
+        mac.feed_u64(last_epoch_ms);
+        mac.feed_str(last_ledger_head_hash);
+        Ok(hex::encode(mac.finalize().into_bytes()))
     }
 }

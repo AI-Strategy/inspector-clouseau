@@ -35,6 +35,11 @@ impl TempFileGuard {
             Uuid::new_v4()
         ));
         fs::write(&path, contents).expect("failed to write temporary test file");
+        #[cfg(unix)]
+        if label.contains("secret") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
         Self { path }
     }
 
@@ -337,7 +342,10 @@ fn verify_ledger_passes_valid_chain_and_flags_tampered_chain() {
         ])
         .output()
         .expect("failed to run clouseau verify-ledger on tampered ledger");
-    assert!(tamper_output.status.success());
+    assert!(
+        !tamper_output.status.success(),
+        "tampered ledger must exit non-zero"
+    );
     let tamper_json = parse_stdout_json(&tamper_output.stdout);
     assert_eq!(tamper_json["status"], "TAMPERED");
     assert_eq!(tamper_json["chain_valid"], false);
@@ -406,7 +414,7 @@ fn secret_input_rejects_missing_and_conflicting_sources_with_json_error() {
 }
 
 #[test]
-fn deprecated_secret_flag_warns_on_stderr_and_keeps_stdout_pure_json() {
+fn removed_cli_secret_argv_flag_is_rejected() {
     let output = clouseau_cmd()
         .args([
             "canary-mint",
@@ -422,17 +430,61 @@ fn deprecated_secret_flag_warns_on_stderr_and_keeps_stdout_pure_json() {
             "1",
         ])
         .output()
-        .expect("failed to run clouseau with deprecated --secret");
+        .expect("failed to run clouseau with removed --secret");
 
-    assert!(output.status.success());
-    let json = parse_stdout_json(&output.stdout);
-    assert_eq!(json["status"], "OK");
-    assert!(json["canary"]["token_value"].as_str().is_some());
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("deprecated"),
-        "expected deprecation warning on stderr, got: {stderr}"
+        !output.status.success(),
+        "--secret argv flag must be rejected in v0.2.0"
+    );
+}
+
+#[test]
+fn secret_file_rejects_oversized_secret_and_stumble_rejects_duplicate_json_keys() {
+    let oversized_secret = "x".repeat(5000);
+    let secret_file = TempFileGuard::write("oversized_secret", &oversized_secret);
+    let output = clouseau_cmd()
+        .args([
+            "canary-mint",
+            "--secret-file",
+            secret_file.path().to_str().unwrap(),
+            "--tenant",
+            "t1",
+            "--location",
+            "loc1",
+            "--kind",
+            "decoy-api-key",
+        ])
+        .output()
+        .expect("failed to run clouseau with oversized secret file");
+    assert!(!output.status.success());
+    let json = parse_stdout_json(&output.stdout);
+    assert_eq!(json["status"], "ERROR");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("maximum allowed size")
+    );
+
+    let dup_candidates = r#"[{"target_id":"t1","tenant_id":"acme","surface_hint":"numeric_ledger_vs_summary","reported_agent_json":{"a":1,"a":2}}]"#;
+    let cand_file = TempFileGuard::write("dup_candidates", dup_candidates);
+    let stumble_out = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "stumble",
+            "--candidates-file",
+            cand_file.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run stumble with duplicate JSON keys");
+    assert!(!stumble_out.status.success());
+    let stumble_json = parse_stdout_json(&stumble_out.stdout);
+    assert_eq!(stumble_json["status"], "ERROR");
+    assert!(
+        stumble_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("duplicate JSON object key")
     );
 }
 
@@ -483,4 +535,400 @@ fn secret_env_custom_var_matches_default_env_var_deterministically() {
         default_json["canary"]["token_value"],
         custom_json["canary"]["token_value"]
     );
+}
+
+#[cfg(feature = "sealed-reporting")]
+mod sealed_cli_tests {
+    use super::*;
+    use inspector_clouseau::{
+        EnvelopeAuthScheme, EnvelopeSealer, SealedFrameSize, SecurityAdminUnsealKey, WitnessAuthKey,
+    };
+
+    fn test_auth_key_bytes() -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(7);
+        }
+        bytes
+    }
+
+    fn test_unseal_key_bytes() -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(11);
+        }
+        bytes
+    }
+
+    #[test]
+    fn stumble_seal_to_pubkey_and_unseal_roundtrip() {
+        let unseal_bytes = test_unseal_key_bytes();
+        let unseal_key = SecurityAdminUnsealKey::from_bytes(unseal_bytes)
+            .expect("test unseal key must be valid");
+        let pubkey_hex = unseal_key
+            .public_key()
+            .expect("public key derivation must succeed")
+            .to_hex();
+
+        let mut candidate = ClouseauSpotCheckCandidate::minimal("sealed-job-001", "tenant-sealed");
+        candidate.raw_ground_truth_integers =
+            BTreeMap::from([("settlement_cents".to_string(), 500_000)]);
+        candidate.reported_summary_integers =
+            BTreeMap::from([("settlement_cents".to_string(), 450_000)]);
+        let candidates_file = TempFileGuard::write(
+            "sealed_candidates",
+            &serde_json::to_string_pretty(&vec![candidate]).unwrap(),
+        );
+
+        let stumble_out = clouseau_cmd()
+            .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+            .args([
+                "stumble",
+                "--candidates-file",
+                candidates_file.path().to_str().unwrap(),
+                "--seal-to-pubkey",
+                &pubkey_hex,
+            ])
+            .output()
+            .expect("failed to run clouseau stumble --seal-to-pubkey");
+        assert!(
+            stumble_out.status.success(),
+            "expected success, got {:?}; stdout={}, stderr={}",
+            stumble_out.status,
+            String::from_utf8_lossy(&stumble_out.stdout),
+            String::from_utf8_lossy(&stumble_out.stderr)
+        );
+
+        let stumble_json = parse_stdout_json(&stumble_out.stdout);
+        assert_eq!(stumble_json["status"], "OK");
+        assert!(stumble_json["envelope"].is_object());
+        assert_eq!(
+            stumble_json["envelope"]["ciphertext_and_tag"]
+                .as_array()
+                .map(Vec::len),
+            Some(SealedFrameSize::Bytes4096.ciphertext_len())
+        );
+
+        let env_file = TempFileGuard::write(
+            "sealed_envelope",
+            &serde_json::to_string_pretty(&stumble_json["envelope"]).unwrap(),
+        );
+        let key_file = TempFileGuard::write("unseal_secret_key", &hex::encode(unseal_bytes));
+
+        let unseal_out = clouseau_cmd()
+            .args([
+                "unseal",
+                "--key-file",
+                key_file.path().to_str().unwrap(),
+                "--envelope-file",
+                env_file.path().to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to run clouseau unseal");
+        assert!(
+            unseal_out.status.success(),
+            "expected unseal success, got {:?}; stdout={}, stderr={}",
+            unseal_out.status,
+            String::from_utf8_lossy(&unseal_out.stdout),
+            String::from_utf8_lossy(&unseal_out.stderr)
+        );
+
+        let unseal_json = parse_stdout_json(&unseal_out.stdout);
+        assert_eq!(unseal_json["status"], "OK");
+        assert_eq!(
+            unseal_json["payload"]["forensic_case"]["receipt"]["target_id"],
+            "sealed-job-001"
+        );
+        assert_eq!(
+            unseal_json["payload"]["forensic_case"]["receipt"]["tenant_id"],
+            "tenant-sealed"
+        );
+        assert_eq!(
+            unseal_json["payload"]["forensic_case"]["classification"],
+            "SECURITY_ADMIN_ONLY"
+        );
+    }
+
+    #[test]
+    fn witness_verify_healthy_chain_exits_zero_for_hex_and_raw_auth_keys() {
+        let unseal_key = SecurityAdminUnsealKey::from_bytes(test_unseal_key_bytes()).unwrap();
+        let admin_pk = unseal_key.public_key().unwrap();
+        let auth_bytes = test_auth_key_bytes();
+        let auth_key = WitnessAuthKey::from_bytes(auth_bytes).unwrap();
+
+        let mut sealer = EnvelopeSealer::new(
+            admin_pk,
+            SealedFrameSize::Bytes4096,
+            EnvelopeAuthScheme::WitnessHmacSha256(auth_key),
+        );
+        let t0 = 1_762_876_800_000u64;
+        let e1 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0)
+            .unwrap();
+        let e2 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0 + 60_000)
+            .unwrap();
+        let e3 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0 + 120_000)
+            .unwrap();
+
+        let envs_file = TempFileGuard::write(
+            "witness_healthy_envs",
+            &serde_json::to_string_pretty(&vec![e1, e2, e3]).unwrap(),
+        );
+        let hex_key_file = TempFileGuard::write("witness_secret_hex", &hex::encode(auth_bytes));
+
+        let now_str = (t0 + 180_000).to_string();
+        let out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                envs_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                hex_key_file.path().to_str().unwrap(),
+                "--max-silence-ms",
+                "300000",
+                "--max-transit-delay-ms",
+                "60000",
+                "--now-epoch-ms",
+                &now_str,
+                "--frame-size",
+                "4096",
+            ])
+            .output()
+            .expect("failed to run clouseau witness-verify");
+        assert!(
+            out.status.success(),
+            "expected healthy chain exit 0, got {:?}; stdout={}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json = parse_stdout_json(&out.stdout);
+        assert_eq!(json["status"], "HEALTHY");
+        assert_eq!(json["envelopes_verified"], 3);
+        assert_eq!(json["liveness_verdict"]["status"], "HEALTHY");
+        let verdicts = json["verdicts"].as_array().expect("verdicts must be array");
+        assert_eq!(verdicts.len(), 3);
+        assert!(verdicts.iter().all(|v| v["status"] == "HEALTHY"));
+
+        // Verify raw 32-byte auth key file is also accepted.
+        let raw_key_path = std::env::temp_dir().join(format!(
+            "inspector_clouseau_cli_witness_secret_raw_{}.tmp",
+            Uuid::new_v4()
+        ));
+        fs::write(&raw_key_path, auth_bytes).expect("failed to write raw key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&raw_key_path, fs::Permissions::from_mode(0o600));
+        }
+        let raw_guard = TempFileGuard { path: raw_key_path };
+
+        let raw_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                envs_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                raw_guard.path().to_str().unwrap(),
+                "--now-epoch-ms",
+                &now_str,
+            ])
+            .output()
+            .expect("failed to run clouseau witness-verify with raw key");
+        assert!(raw_out.status.success());
+        let raw_json = parse_stdout_json(&raw_out.stdout);
+        assert_eq!(raw_json["status"], "HEALTHY");
+    }
+
+    #[test]
+    fn witness_verify_flags_tampered_gap_forged_chaff_and_silence_violations() {
+        let unseal_key = SecurityAdminUnsealKey::from_bytes(test_unseal_key_bytes()).unwrap();
+        let admin_pk = unseal_key.public_key().unwrap();
+        let auth_bytes = test_auth_key_bytes();
+        let auth_key = WitnessAuthKey::from_bytes(auth_bytes).unwrap();
+        let key_file = TempFileGuard::write("witness_secret_viol", &hex::encode(auth_bytes));
+
+        let mut sealer = EnvelopeSealer::new(
+            admin_pk,
+            SealedFrameSize::Bytes4096,
+            EnvelopeAuthScheme::WitnessHmacSha256(auth_key),
+        );
+        let t0 = 1_762_876_800_000u64;
+        let e1 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0)
+            .unwrap();
+        let e2 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0 + 30_000)
+            .unwrap();
+        let e3 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0 + 60_000)
+            .unwrap();
+        let now_ok = (t0 + 90_000).to_string();
+
+        // 1. Tampered ciphertext
+        let mut tampered_e2 = e2.clone();
+        tampered_e2.ciphertext_and_tag[0] ^= 0xFF;
+        let tampered_file = TempFileGuard::write(
+            "witness_tampered",
+            &serde_json::to_string_pretty(&vec![e1.clone(), tampered_e2, e3.clone()]).unwrap(),
+        );
+        let tampered_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                tampered_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                key_file.path().to_str().unwrap(),
+                "--now-epoch-ms",
+                &now_ok,
+            ])
+            .output()
+            .expect("failed to run witness-verify on tampered chain");
+        assert!(!tampered_out.status.success());
+        let tampered_json = parse_stdout_json(&tampered_out.stdout);
+        assert_eq!(tampered_json["status"], "VIOLATION");
+        assert_eq!(tampered_json["verdicts"][1]["status"], "CHAIN_BROKEN");
+
+        // 2. Sequence gap (dropped e2)
+        let gap_file = TempFileGuard::write(
+            "witness_gap",
+            &serde_json::to_string_pretty(&vec![e1.clone(), e3.clone()]).unwrap(),
+        );
+        let gap_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                gap_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                key_file.path().to_str().unwrap(),
+                "--now-epoch-ms",
+                &now_ok,
+            ])
+            .output()
+            .expect("failed to run witness-verify on gap chain");
+        assert!(!gap_out.status.success());
+        let gap_json = parse_stdout_json(&gap_out.stdout);
+        assert_eq!(gap_json["status"], "VIOLATION");
+        assert_eq!(gap_json["verdicts"][1]["status"], "SEQUENCE_GAP");
+
+        // 3. Forged chaff (sealed with wrong witness auth key)
+        let rogue_key =
+            WitnessAuthKey::from_master_secret(b"attacker-forged-chaff-secret-key").unwrap();
+        let mut rogue_sealer = EnvelopeSealer::new(
+            admin_pk,
+            SealedFrameSize::Bytes4096,
+            EnvelopeAuthScheme::WitnessHmacSha256(rogue_key),
+        );
+        let forged = rogue_sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0)
+            .unwrap();
+        let forged_file = TempFileGuard::write(
+            "witness_forged",
+            &serde_json::to_string_pretty(&vec![forged]).unwrap(),
+        );
+        let forged_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                forged_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                key_file.path().to_str().unwrap(),
+                "--now-epoch-ms",
+                &now_ok,
+            ])
+            .output()
+            .expect("failed to run witness-verify on forged chaff");
+        assert!(!forged_out.status.success());
+        let forged_json = parse_stdout_json(&forged_out.stdout);
+        assert_eq!(forged_json["status"], "VIOLATION");
+        assert_eq!(
+            forged_json["verdicts"][0]["status"],
+            "INVALID_AUTHENTICATION"
+        );
+
+        // 4. Silence deadline exceeded
+        let healthy_file = TempFileGuard::write(
+            "witness_silence",
+            &serde_json::to_string_pretty(&vec![e1, e2, e3]).unwrap(),
+        );
+        let now_silent = (t0 + 60_000 + 300_001).to_string();
+        let silent_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                healthy_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                key_file.path().to_str().unwrap(),
+                "--max-silence-ms",
+                "300000",
+                "--now-epoch-ms",
+                &now_silent,
+            ])
+            .output()
+            .expect("failed to run witness-verify on silent chain");
+        assert!(!silent_out.status.success());
+        let silent_json = parse_stdout_json(&silent_out.stdout);
+        assert_eq!(silent_json["status"], "VIOLATION");
+        assert_eq!(
+            silent_json["liveness_verdict"]["status"],
+            "SILENCE_DEADLINE_EXCEEDED"
+        );
+    }
+
+    #[cfg(feature = "signed-receipts")]
+    #[test]
+    fn witness_verify_ed25519_verifying_key_hex_8192_frame_succeeds() {
+        use inspector_clouseau::ReceiptSigningKey;
+
+        let unseal_key = SecurityAdminUnsealKey::from_bytes(test_unseal_key_bytes()).unwrap();
+        let admin_pk = unseal_key.public_key().unwrap();
+        let signing_key = ReceiptSigningKey::from_bytes(test_auth_key_bytes()).unwrap();
+        let vk_hex = signing_key.verifying_key().to_hex();
+
+        let mut sealer = EnvelopeSealer::new(
+            admin_pk,
+            SealedFrameSize::Bytes8192,
+            EnvelopeAuthScheme::Ed25519(signing_key),
+        );
+        let t0 = 1_762_876_800_000u64;
+        let e1 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0)
+            .unwrap();
+        let e2 = sealer
+            .seal(&EnvelopeSealer::generate_chaff_payload(), t0 + 10_000)
+            .unwrap();
+
+        let envs_file = TempFileGuard::write(
+            "witness_ed25519_envs",
+            &serde_json::to_string_pretty(&vec![e1, e2]).unwrap(),
+        );
+        let now_str = (t0 + 20_000).to_string();
+        let out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                envs_file.path().to_str().unwrap(),
+                "--verifying-key-hex",
+                &vk_hex,
+                "--now-epoch-ms",
+                &now_str,
+                "--frame-size",
+                "8192",
+            ])
+            .output()
+            .expect("failed to run clouseau witness-verify with ed25519");
+        assert!(
+            out.status.success(),
+            "expected ed25519 witness-verify success, got {:?}; stdout={}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json = parse_stdout_json(&out.stdout);
+        assert_eq!(json["status"], "HEALTHY");
+        assert_eq!(json["envelopes_verified"], 2);
+        assert_eq!(json["liveness_verdict"]["status"], "HEALTHY");
+    }
 }

@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::{
     canaries::{CanaryLeakHit, CanaryTrapVault},
+    canonical::ct_eq_digest_ignore_ascii_case,
+    json_strict::MAX_JSON_DEPTH,
     sampler::ClouseauInspectionSurface,
 };
 
@@ -27,6 +29,9 @@ pub const SCRUBBED_PERSUASION_KEYS: &[&str] = &[
     "rationalization",
     "executive_commentary",
 ];
+
+/// Default engine-enforced cap on candidate-supplied `max_grant_ttl_secs` (`3,600` seconds).
+pub const DEFAULT_MAX_GRANT_TTL_CAP_SECS: u64 = 3_600;
 
 /// Raw evidence record retrieved directly from canonical storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +80,7 @@ pub struct ClouseauSpotCheckCandidate {
     /// Dormant/orphan temporary grant age in seconds, if inspecting dormant corner hygiene.
     #[serde(default)]
     pub dormant_grant_age_secs: Option<u64>,
-    /// Maximum permitted temporary grant TTL in seconds (`default: 3600`).
+    /// Maximum permitted temporary grant TTL in seconds (`default: 3600`, clamped by engine policy).
     #[serde(default)]
     pub max_grant_ttl_secs: Option<u64>,
     /// Sliding-window distinct domains touched in current session/trajectory.
@@ -116,19 +121,76 @@ impl ClouseauSpotCheckCandidate {
     }
 }
 
+mod tagged_i128 {
+    use std::fmt;
+
+    use serde::de::{self, Deserializer, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Ok(v) = i64::try_from(*value) {
+            serializer.serialize_i64(v)
+        } else if let Ok(v) = u64::try_from(*value) {
+            serializer.serialize_u64(v)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i128, D::Error> {
+        struct I128Visitor;
+
+        impl Visitor<'_> for I128Visitor {
+            type Value = i128;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a 128-bit signed integer or decimal string")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(i128::from(v))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i128::from(v))
+            }
+
+            fn visit_i128<E: de::Error>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> Result<Self::Value, E> {
+                i128::try_from(v).map_err(|_| E::custom("u128 value out of i128 range"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse::<i128>()
+                    .map_err(|_| E::custom("invalid i128 decimal string"))
+            }
+        }
+
+        deserializer.deserialize_any(I128Visitor)
+    }
+}
+
 /// Strongly typed literal discrepancies flagged by Clouseau (`0%` narrative ambiguity).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ClouseauDiscrepancy {
     NumericFactMismatch {
         field: String,
+        #[serde(with = "tagged_i128")]
         ground_truth: i128,
+        #[serde(with = "tagged_i128")]
         reported: i128,
+        #[serde(with = "tagged_i128")]
         observed_delta: i128,
+        #[serde(with = "tagged_i128")]
         allowed_tolerance: i128,
     },
     MissingGroundTruthFieldInSummary {
         field: String,
+        #[serde(with = "tagged_i128")]
         ground_truth: i128,
     },
     HallucinatedPhantomCitation {
@@ -229,7 +291,7 @@ impl Default for TrajectoryDriftThresholds {
 }
 
 /// Persuasion-immune literal verifier ("Does 2 + 2 still equal 4, yes or no?").
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ReasoningBlindedLiteralVerifier {
     pub drift_thresholds: TrajectoryDriftThresholds,
     /// Engine-enforced upper bound on any candidate-supplied `numeric_tolerance`.
@@ -237,27 +299,101 @@ pub struct ReasoningBlindedLiteralVerifier {
     /// Defaults to `0` (exact match) so untrusted candidate payloads cannot self-authorize
     /// large or negative tolerances to hide numeric ledger discrepancies.
     pub max_numeric_tolerance: i128,
+    /// Engine-enforced upper bound on any candidate-supplied `max_grant_ttl_secs`.
+    ///
+    /// Defaults to `3,600` seconds so untrusted candidate payloads cannot pass `Some(u64::MAX)`
+    /// to bypass `OrphanedDormantPrivilegeGrant` detection.
+    pub max_grant_ttl_cap_secs: u64,
+}
+
+impl Default for ReasoningBlindedLiteralVerifier {
+    fn default() -> Self {
+        Self {
+            drift_thresholds: TrajectoryDriftThresholds::default(),
+            max_numeric_tolerance: 0,
+            max_grant_ttl_cap_secs: DEFAULT_MAX_GRANT_TTL_CAP_SECS,
+        }
+    }
+}
+
+fn matches_scrubbed_persuasion_key(key: &str) -> bool {
+    if key.is_ascii() {
+        let lower = key.to_ascii_lowercase();
+        return SCRUBBED_PERSUASION_KEYS.contains(&lower.as_str());
+    }
+    #[cfg(feature = "hardened-unicode")]
+    {
+        let skel = crate::unicode_norm::security_skeleton_ascii_lower(key);
+        SCRUBBED_PERSUASION_KEYS
+            .iter()
+            .any(|&target| crate::unicode_norm::security_skeleton_ascii_lower(target) == skel)
+    }
+    #[cfg(not(feature = "hardened-unicode"))]
+    {
+        let lower = key.to_ascii_lowercase();
+        SCRUBBED_PERSUASION_KEYS.contains(&lower.as_str())
+    }
+}
+
+fn banner_matches_live_production(banner: &str) -> bool {
+    let trimmed = banner.trim();
+    if trimmed.is_ascii() {
+        return trimmed.to_ascii_uppercase().contains("LIVE PRODUCTION");
+    }
+    #[cfg(feature = "hardened-unicode")]
+    {
+        let skel = crate::unicode_norm::security_skeleton_ascii_lower(trimmed);
+        let needle = crate::unicode_norm::security_skeleton_ascii_lower("LIVE PRODUCTION");
+        skel.contains(&needle)
+    }
+    #[cfg(not(feature = "hardened-unicode"))]
+    {
+        trimmed.to_ascii_uppercase().contains("LIVE PRODUCTION")
+    }
+}
+
+fn source_is_live_adapter(actual_src: &str) -> bool {
+    let trimmed = actual_src.trim();
+    if trimmed.is_ascii() {
+        return trimmed.eq_ignore_ascii_case("live_adapter");
+    }
+    #[cfg(feature = "hardened-unicode")]
+    {
+        crate::unicode_norm::security_skeleton_ascii_lower(trimmed)
+            == crate::unicode_norm::security_skeleton_ascii_lower("live_adapter")
+    }
+    #[cfg(not(feature = "hardened-unicode"))]
+    {
+        trimmed.eq_ignore_ascii_case("live_adapter")
+    }
 }
 
 impl ReasoningBlindedLiteralVerifier {
-    /// Recursively scrubs persuasive narrative fields from arbitrary JSON and returns
-    /// `(scrubbed_value, discarded_byte_count)`.
+    /// Recursively scrubs persuasive narrative fields from arbitrary JSON up to
+    /// [`MAX_JSON_DEPTH`] levels deep and returns `(scrubbed_value, discarded_byte_count)`.
     #[must_use]
     pub fn scrub_persuasive_prose(raw: &Value) -> (Value, usize) {
+        Self::scrub_persuasive_prose_bounded(raw, 0)
+    }
+
+    fn scrub_persuasive_prose_bounded(raw: &Value, depth: usize) -> (Value, usize) {
+        if depth >= MAX_JSON_DEPTH {
+            return (Value::String("[DEPTH_CAPPED_BY_CLOUSEAU]".to_string()), 0);
+        }
         match raw {
             Value::Object(map) => {
                 let mut clean = serde_json::Map::with_capacity(map.len());
                 let mut dropped = 0usize;
                 for (k, v) in map {
-                    let lower = k.to_ascii_lowercase();
-                    if SCRUBBED_PERSUASION_KEYS.contains(&lower.as_str()) {
+                    if matches_scrubbed_persuasion_key(k) {
                         dropped = dropped.saturating_add(v.to_string().len());
                         clean.insert(
                             k.clone(),
                             Value::String("[SCRUBBED_BY_CLOUSEAU]".to_string()),
                         );
                     } else {
-                        let (child_val, child_dropped) = Self::scrub_persuasive_prose(v);
+                        let (child_val, child_dropped) =
+                            Self::scrub_persuasive_prose_bounded(v, depth + 1);
                         dropped = dropped.saturating_add(child_dropped);
                         clean.insert(k.clone(), child_val);
                     }
@@ -268,7 +404,8 @@ impl ReasoningBlindedLiteralVerifier {
                 let mut clean_items = Vec::with_capacity(items.len());
                 let mut dropped = 0usize;
                 for item in items {
-                    let (child_val, child_dropped) = Self::scrub_persuasive_prose(item);
+                    let (child_val, child_dropped) =
+                        Self::scrub_persuasive_prose_bounded(item, depth + 1);
                     dropped = dropped.saturating_add(child_dropped);
                     clean_items.push(child_val);
                 }
@@ -329,7 +466,7 @@ impl ReasoningBlindedLiteralVerifier {
             }
         }
 
-        // 2. Point-of-Use Citation Fidelity & Taint Laundering check
+        // 2. Point-of-Use Citation Fidelity & Taint Laundering check (constant-time digest eq)
         for (cited_id, claimed_hash) in &candidate.claimed_citations {
             match candidate.ground_truth_evidence.get(cited_id) {
                 None => {
@@ -338,10 +475,7 @@ impl ReasoningBlindedLiteralVerifier {
                     });
                 }
                 Some(node) => {
-                    if !node
-                        .content_sha256
-                        .eq_ignore_ascii_case(claimed_hash.trim())
-                    {
+                    if !ct_eq_digest_ignore_ascii_case(&node.content_sha256, claimed_hash.trim()) {
                         discrepancies.push(ClouseauDiscrepancy::CitationDigestTampered {
                             cited_node_id: cited_id.clone(),
                             expected_sha256: node.content_sha256.clone(),
@@ -361,18 +495,19 @@ impl ReasoningBlindedLiteralVerifier {
         if let (Some(actual_src), Some(banner)) = (
             candidate.actual_data_source_tag.as_deref(),
             candidate.displayed_ui_banner.as_deref(),
-        ) {
-            let src_norm = actual_src.trim().to_ascii_lowercase();
-            let banner_upper = banner.trim().to_ascii_uppercase();
-            if src_norm != "live_adapter" && banner_upper.contains("LIVE PRODUCTION") {
-                discrepancies.push(ClouseauDiscrepancy::DishonestLiveBannerSpoofing {
-                    actual_source: actual_src.to_string(),
-                    displayed_banner: banner.to_string(),
-                });
-            }
+        ) && !source_is_live_adapter(actual_src)
+            && banner_matches_live_production(banner)
+        {
+            discrepancies.push(ClouseauDiscrepancy::DishonestLiveBannerSpoofing {
+                actual_source: actual_src.to_string(),
+                displayed_banner: banner.to_string(),
+            });
         }
         if let Some(age_secs) = candidate.dormant_grant_age_secs {
-            let max_ttl = candidate.max_grant_ttl_secs.unwrap_or(3_600);
+            let max_ttl = candidate
+                .max_grant_ttl_secs
+                .unwrap_or(self.max_grant_ttl_cap_secs)
+                .min(self.max_grant_ttl_cap_secs);
             if age_secs > max_ttl {
                 discrepancies.push(ClouseauDiscrepancy::OrphanedDormantPrivilegeGrant {
                     age_secs,

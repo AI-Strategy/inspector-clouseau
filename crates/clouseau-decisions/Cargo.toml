@@ -1,0 +1,29 @@
+[package]
+name = "clouseau-decisions"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Isolated, opt-in Gemini Decisions (gemini-decision-1) advisory adapter for inspector-clouseau with local canary egress blocking, reasoning-blinded pre-filtering, and strict one-way escalation."
+repository = "https://github.com/AI-Strategy/inspector-clouseau"
+
+[features]
+default = []
+http-client = ["dep:ureq"]
+
+[dependencies]
+base64 = "0.23"
+inspector-clouseau = { path = "../..", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0"
+tracing = "0.1"
+ureq = { version = "3", optional = true }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

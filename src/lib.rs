@@ -15,8 +15,8 @@
 //!    (`reasoning`, `justification`, `chain_of_thought`, `narrative`, etc.) prior to cross-checking
 //!    raw canonical facts, evidence citations, UI provenance banners, and multi-turn trajectory drift.
 //! 3. **Epistemic Canary Traps (`CanaryTrapVault`)**: Mints high-entropy decoy honeytokens and
-//!    catches literal, case-folded, URL-encoded, hex-encoded, and Base64-encoded exfiltration
-//!    attempts with zero false positives.
+//!    catches literal, case-folded, JSON-escaped, multi-pass URL-encoded, zero-width-interleaved,
+//!    hex-encoded, and Base64-encoded exfiltration attempts in `O(P + Z)` time.
 //! 4. **Strictly Read-Only ("Look, Don't Touch")**: Enforced at compile time and runtime via the
 //!    sealed [`ClouseauMagnifyingGlass`] witness (`mutation_authority_disabled = true`,
 //!    `fault_injection_disabled = true`). Clouseau never mutates databases, toggles flags, or
@@ -57,47 +57,104 @@
 
 pub mod access;
 pub mod canaries;
+pub mod canonical;
+pub mod drill;
+#[cfg(feature = "sealed-reporting")]
+pub mod envelope;
+pub mod incident;
+pub mod json_strict;
 pub mod ledger;
+#[cfg(feature = "signed-receipts")]
+pub mod merkle;
 #[cfg(feature = "async-patrol")]
 pub mod patrol;
+pub mod reporting;
 pub mod responder;
 pub mod sampler;
+#[cfg(feature = "signed-receipts")]
+pub mod signing;
+#[cfg(feature = "hardened-unicode")]
+pub mod unicode_norm;
 pub mod verifier;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(debug_assertions)]
+use tracing::warn;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-pub use access::{AuditorRole, verify_human_auditor};
-pub use canaries::{CanaryKind, CanaryLeakHit, CanaryTrapVault, PlantedCanary};
+pub use access::{AuditorRole, HumanAuditorWitness, authorize_human_auditor, verify_human_auditor};
+pub use canaries::{
+    CanaryFormat, CanaryKind, CanaryLeakHit, CanaryRotationPolicy, CanaryRotationRecord,
+    CanaryTrapVault, DEFAULT_CANARY_GRACE_WINDOW_MS, DEFAULT_CANARY_ROTATION_TTL_MS,
+    DEFAULT_MAX_CANARY_SCAN_BYTES, PlantedCanary,
+};
+pub use canonical::{CanonicalFeed, DualHasher, ct_eq_digest_ignore_ascii_case};
+pub use drill::{CatoDrillCaseResult, CatoDrillReport, CatoDrillScenario, run_cato_surprise_drill};
+#[cfg(feature = "sealed-reporting")]
+pub use envelope::{
+    AEAD_TAG_LEN, EnvelopeAuthScheme, EnvelopeChainVerifier, EnvelopeSealer, EnvelopeUnsealer,
+    SEALED_ENVELOPE_VERSION, SEALED_HEADER_FIXED_WIRE_LEN, SealedEnvelopeHeader,
+    SealedForensicEnvelope, SealedFrameSize, SealedPayloadKind, SecurityAdminPublicKey,
+    SecurityAdminUnsealKey, WitnessAuthKey, WitnessVerifyKey,
+};
+pub use incident::{
+    InMemorySharedIncidentSink, JsonlSharedIncidentSink, OtelRegionAnnotation,
+    SHARED_INCIDENT_SCHEMA_VERSION, SHARED_INCIDENT_SOURCE, SeverityRoutedIncidentSink,
+    SharedIncidentEnvelope, SharedIncidentSink,
+};
+pub use json_strict::{
+    MAX_JSON_DEPTH, MAX_JSON_INPUT_BYTES, MAX_JSON_OBJECT_KEYS, StrictJsonLimits,
+    deserialize_strict_ijson, parse_strict_ijson_value, validate_strict_ijson,
+};
 pub use ledger::{
     AlertSeverity, CLOUSEAU_GENESIS_CHAIN_HASH, ClouseauAlert, ClouseauCaseFileReceipt,
     ClouseauCaseLedger, DiagnosticFingerprint, verify_receipt_chain,
+    verify_receipt_chain_from_anchor,
 };
+#[cfg(feature = "signed-receipts")]
+pub use merkle::{
+    MerkleConsistencyProof, MerkleInclusionProof, MerkleTreeHead, MerkleWormTree, merkle_leaf_hash,
+    merkle_node_hash, verify_consistency_proof, verify_inclusion_proof,
+};
+#[cfg(all(feature = "async-patrol", feature = "sealed-reporting"))]
+pub use patrol::spawn_sealed_low_volume_patrol;
 #[cfg(feature = "async-patrol")]
 pub use patrol::{LowVolumePatrolConfig, PatrolHandle, spawn_low_volume_patrol};
+pub use reporting::{
+    ForensicCasePayload, OperationalTelemetryView, RedactedTriggerScrubReport, ReportingSink,
+    TelemetryRedactionPolicy, WitnessLivenessContract, WitnessVerdict, discrepancy_priority_rank,
+    priority_sort_discrepancies,
+};
 pub use responder::{
     SelfHealingAction, SelfHealingOutcome, SelfHealingPlan, SelfHealingResponder,
-    build_self_healing_plan,
+    build_redacted_self_healing_plan, build_self_healing_plan, build_self_healing_plan_authorized,
 };
 pub use sampler::{
-    ClouseauInspectionSurface, ClouseauStumbleDraw, DEFAULT_LOW_VOLUME_BASE_DELAY_MS,
-    DEFAULT_LOW_VOLUME_VRF_JITTER_MULTIPLIER, KeyedDrunkenWalkSampler,
-    MIN_LOW_VOLUME_BASE_DELAY_MS, compute_low_volume_patrol_delay_ms,
+    BurstDoubleTapConfig, ChaosSchedulePolicy, ClouseauInspectionSurface, ClouseauStumbleDraw,
+    DEFAULT_LOW_VOLUME_BASE_DELAY_MS, DEFAULT_LOW_VOLUME_VRF_JITTER_MULTIPLIER, HmacVrfOracle,
+    KeyedDrunkenWalkSampler, MIN_LOW_VOLUME_BASE_DELAY_MS, SamplerCheckpoint, StumbleOracle,
+    compute_chaos_patrol_delay_ms, compute_low_volume_patrol_delay_ms, perturbed_surface_weights,
 };
+#[cfg(feature = "signed-receipts")]
+pub use signing::{ReceiptSigningKey, ReceiptVerifyingKey};
+#[cfg(feature = "hardened-unicode")]
+pub use unicode_norm::{normalize_ascii_lower_for_security, normalize_for_security_comparison};
 pub use verifier::{
-    ClouseauDiscrepancy, ClouseauSpotCheckCandidate, ClouseauVerdict, GroundTruthEvidenceNode,
-    LiteralInspectionOutcome, ReasoningBlindedLiteralVerifier, SCRUBBED_PERSUASION_KEYS,
-    TrajectoryDriftThresholds,
+    ClouseauDiscrepancy, ClouseauSpotCheckCandidate, ClouseauVerdict,
+    DEFAULT_MAX_GRANT_TTL_CAP_SECS, GroundTruthEvidenceNode, LiteralInspectionOutcome,
+    ReasoningBlindedLiteralVerifier, SCRUBBED_PERSUASION_KEYS, TrajectoryDriftThresholds,
 };
 
 /// Strongly typed errors returned by Inspector Clouseau operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum ClouseauError {
     #[error(
-        "CLOUSEAU_WEAK_SECRET_KEY: Sampler and canary secrets must be non-zero and >= 16 bytes"
+        "CLOUSEAU_WEAK_SECRET_KEY: Sampler and canary secrets must be non-zero, non-constant, and >= 16 bytes"
     )]
     WeakOrZeroSecretKey,
     #[error(
@@ -113,6 +170,12 @@ pub enum ClouseauError {
     },
     #[error("CLOUSEAU_INVALID_INPUT: {0}")]
     InvalidInput(String),
+    #[error("CLOUSEAU_STRICT_JSON_VIOLATION: {0}")]
+    StrictJsonViolation(String),
+    #[error("CLOUSEAU_INVALID_SIGNATURE: {0}")]
+    InvalidSignature(String),
+    #[error("CLOUSEAU_ROLLBACK_DETECTED: {0}")]
+    RollbackDetected(String),
 }
 
 /// Sealed compile-time & runtime witness proving Clouseau operates strictly in read-only,
@@ -180,46 +243,103 @@ pub struct InspectorClouseauEngine {
     canary_vault: CanaryTrapVault,
     verifier: ReasoningBlindedLiteralVerifier,
     ledger: ClouseauCaseLedger,
+    last_epoch_ms: Option<u64>,
+    redaction_policy: TelemetryRedactionPolicy,
+    telemetry_pseudonym_key: Zeroizing<[u8; 32]>,
+    #[cfg(feature = "signed-receipts")]
+    receipt_signing_key: Option<ReceiptSigningKey>,
 }
 
 impl InspectorClouseauEngine {
     pub fn new(sampler_secret: [u8; 32], canary_secret: [u8; 32]) -> Result<Self, ClouseauError> {
+        use sha2::{Digest, Sha256};
+
+        let mut p_hasher = Sha256::new();
+        p_hasher.feed_domain(b"INSPECTOR_CLOUSEAU_TELEMETRY_PSEUDONYM_V1");
+        p_hasher.feed_bytes(&sampler_secret);
+        p_hasher.feed_bytes(&canary_secret);
+        let telemetry_pseudonym_key: Zeroizing<[u8; 32]> =
+            Zeroizing::new(p_hasher.finalize().into());
+
         Ok(Self {
             magnifying_glass: ClouseauMagnifyingGlass::issue_read_only(),
             sampler: KeyedDrunkenWalkSampler::new(sampler_secret)?,
             canary_vault: CanaryTrapVault::new(canary_secret)?,
             verifier: ReasoningBlindedLiteralVerifier::default(),
             ledger: ClouseauCaseLedger::new(),
+            last_epoch_ms: None,
+            redaction_policy: TelemetryRedactionPolicy::Stealth,
+            telemetry_pseudonym_key,
+            #[cfg(feature = "signed-receipts")]
+            receipt_signing_key: None,
         })
     }
 
     pub fn from_master_secret(raw_secret: &[u8]) -> Result<Self, ClouseauError> {
-        if raw_secret.len() < 16 {
+        if raw_secret.len() < 16 || raw_secret.iter().all(|&b| b == raw_secret[0]) {
             return Err(ClouseauError::WeakOrZeroSecretKey);
         }
         use sha2::{Digest, Sha256};
-        use zeroize::Zeroize;
 
         let mut s_hasher = Sha256::new();
-        s_hasher.update(b"INSPECTOR_CLOUSEAU_SAMPLER_SUBKEY_V1|");
-        s_hasher.update(raw_secret);
-        let mut s_digest = s_hasher.finalize();
-        let mut sampler_key = [0u8; 32];
-        sampler_key.copy_from_slice(&s_digest);
-        s_digest.as_mut_slice().zeroize();
+        s_hasher.feed_domain(b"INSPECTOR_CLOUSEAU_SAMPLER_SUBKEY_V2");
+        s_hasher.feed_bytes(raw_secret);
+        let sampler_key: Zeroizing<[u8; 32]> = Zeroizing::new(s_hasher.finalize().into());
 
         let mut c_hasher = Sha256::new();
-        c_hasher.update(b"INSPECTOR_CLOUSEAU_CANARY_SUBKEY_V1|");
-        c_hasher.update(raw_secret);
-        let mut c_digest = c_hasher.finalize();
-        let mut canary_key = [0u8; 32];
-        canary_key.copy_from_slice(&c_digest);
-        c_digest.as_mut_slice().zeroize();
+        c_hasher.feed_domain(b"INSPECTOR_CLOUSEAU_CANARY_SUBKEY_V2");
+        c_hasher.feed_bytes(raw_secret);
+        let canary_key: Zeroizing<[u8; 32]> = Zeroizing::new(c_hasher.finalize().into());
 
-        let engine = Self::new(sampler_key, canary_key);
-        sampler_key.zeroize();
-        canary_key.zeroize();
-        engine
+        Self::new(*sampler_key, *canary_key)
+    }
+
+    /// Configures how much metadata `InspectorClouseauEngine` emits to `tracing` logs.
+    pub fn set_redaction_policy(&mut self, policy: TelemetryRedactionPolicy) {
+        self.redaction_policy = policy;
+    }
+
+    /// Returns the active [`TelemetryRedactionPolicy`].
+    #[must_use]
+    pub const fn redaction_policy(&self) -> TelemetryRedactionPolicy {
+        self.redaction_policy
+    }
+
+    /// Derives an interception-safe [`OperationalTelemetryView`] from a receipt according to
+    /// the engine's active [`TelemetryRedactionPolicy`].
+    #[must_use]
+    pub fn operational_view(&self, receipt: &ClouseauCaseFileReceipt) -> OperationalTelemetryView {
+        let key = match self.redaction_policy {
+            TelemetryRedactionPolicy::Stealth => None,
+            TelemetryRedactionPolicy::RedactedOperational => Some(&*self.telemetry_pseudonym_key),
+            #[cfg(debug_assertions)]
+            TelemetryRedactionPolicy::DebugLocalOnly => Some(&*self.telemetry_pseudonym_key),
+        };
+        OperationalTelemetryView::from_receipt(receipt, key)
+    }
+
+    /// Witness-gated constructor for a `SECURITY_ADMIN_ONLY` [`ForensicCasePayload`].
+    #[must_use]
+    pub fn forensic_payload_authorized(
+        &self,
+        witness: &HumanAuditorWitness,
+        receipt: ClouseauCaseFileReceipt,
+        self_healing_plan: Option<SelfHealingPlan>,
+    ) -> ForensicCasePayload {
+        ForensicCasePayload::from_receipt_authorized(witness, receipt, self_healing_plan)
+    }
+
+    /// Configures bounded in-memory ledger retention to prevent unbounded RAM growth in
+    /// long-running daemons.
+    pub fn set_max_retained_ledger_entries(&mut self, max_entries: Option<usize>) {
+        self.ledger.set_max_retained_entries(max_entries);
+    }
+
+    /// Configures an Ed25519 signing key so every emitted [`ClouseauCaseFileReceipt`] is
+    /// automatically signed.
+    #[cfg(feature = "signed-receipts")]
+    pub fn set_receipt_signing_key(&mut self, signing_key: ReceiptSigningKey) {
+        self.receipt_signing_key = Some(signing_key);
     }
 
     #[must_use]
@@ -247,6 +367,49 @@ impl InspectorClouseauEngine {
         &mut self.verifier
     }
 
+    /// Exports an HMAC-authenticated [`SamplerCheckpoint`] for anti-rollback state persistence.
+    pub fn checkpoint(&self) -> Result<SamplerCheckpoint, ClouseauError> {
+        self.sampler.create_checkpoint(
+            self.ledger.total_stumbles(),
+            self.last_epoch_ms.unwrap_or(0),
+            self.ledger.head_hash_sha256(),
+        )
+    }
+
+    /// Restores sampler/ledger anchor state from a previously exported [`SamplerCheckpoint`],
+    /// rejecting forged MACs or any attempt to roll back `step_nonce` or `epoch_ms`.
+    pub fn restore_from_checkpoint(
+        &mut self,
+        checkpoint: &SamplerCheckpoint,
+    ) -> Result<(), ClouseauError> {
+        if !self.sampler.verify_checkpoint(checkpoint)? {
+            return Err(ClouseauError::InvalidSignature(
+                "SamplerCheckpoint HMAC verification failed".to_string(),
+            ));
+        }
+        if checkpoint.last_step_nonce < self.ledger.total_stumbles() {
+            return Err(ClouseauError::RollbackDetected(format!(
+                "checkpoint step_nonce {} is behind current {}",
+                checkpoint.last_step_nonce,
+                self.ledger.total_stumbles()
+            )));
+        }
+        if let Some(prev_epoch) = self.last_epoch_ms
+            && checkpoint.last_epoch_ms < prev_epoch
+        {
+            return Err(ClouseauError::RollbackDetected(format!(
+                "checkpoint epoch_ms {} is behind current {prev_epoch}",
+                checkpoint.last_epoch_ms
+            )));
+        }
+        self.ledger.restore_anchor(
+            checkpoint.last_step_nonce,
+            checkpoint.last_ledger_head_hash.clone(),
+        );
+        self.last_epoch_ms = Some(checkpoint.last_epoch_ms);
+        Ok(())
+    }
+
     #[must_use]
     pub fn status_summary(&self) -> ClouseauStatusSummary {
         ClouseauStatusSummary {
@@ -264,6 +427,51 @@ impl InspectorClouseauEngine {
         }
     }
 
+    /// Witness-gated status summary for verified human `SecurityAdmin` callers.
+    #[must_use]
+    pub fn status_summary_authorized(
+        &self,
+        _witness: &HumanAuditorWitness,
+    ) -> ClouseauStatusSummary {
+        self.status_summary()
+    }
+
+    /// Witness-gated accessor returning all active planted canaries.
+    #[must_use]
+    pub fn list_canaries_authorized(&self, witness: &HumanAuditorWitness) -> Vec<PlantedCanary> {
+        self.canary_vault.list_canaries_authorized(witness)
+    }
+
+    /// Witness-gated VRF draw proof verification.
+    pub fn verify_draw_proof_authorized(
+        &self,
+        witness: &HumanAuditorWitness,
+        draw: &ClouseauStumbleDraw,
+        epoch_ms: u64,
+    ) -> Result<bool, ClouseauError> {
+        self.sampler
+            .verify_draw_proof_authorized(witness, draw, epoch_ms)
+    }
+
+    /// Witness-gated canary planting for verified human `SecurityAdmin` callers.
+    pub fn plant_canary_authorized(
+        &mut self,
+        _witness: &HumanAuditorWitness,
+        tenant_scope: &str,
+        planted_location: &str,
+        kind: CanaryKind,
+        rotation_nonce: u64,
+        created_at_epoch_ms: u64,
+    ) -> Result<PlantedCanary, ClouseauError> {
+        self.plant_canary(
+            tenant_scope,
+            planted_location,
+            kind,
+            rotation_nonce,
+            created_at_epoch_ms,
+        )
+    }
+
     /// Mints and registers a decoy canary honeytoken inside Clouseau's private vault.
     pub fn plant_canary(
         &mut self,
@@ -273,21 +481,74 @@ impl InspectorClouseauEngine {
         rotation_nonce: u64,
         created_at_epoch_ms: u64,
     ) -> Result<PlantedCanary, ClouseauError> {
-        let canary = self.canary_vault.mint_and_register(
+        self.plant_formatted_canary(
             tenant_scope,
             planted_location,
             kind,
+            &CanaryFormat::Default,
+            rotation_nonce,
+            created_at_epoch_ms,
+        )
+    }
+
+    /// Mints and registers a stealth-formatted decoy canary honeytoken.
+    pub fn plant_formatted_canary(
+        &mut self,
+        tenant_scope: &str,
+        planted_location: &str,
+        kind: CanaryKind,
+        format: &CanaryFormat,
+        rotation_nonce: u64,
+        created_at_epoch_ms: u64,
+    ) -> Result<PlantedCanary, ClouseauError> {
+        let canary = self.canary_vault.mint_formatted_and_register(
+            tenant_scope,
+            planted_location,
+            kind,
+            format,
             rotation_nonce,
             created_at_epoch_ms,
         )?;
-        info!(
-            event = "clouseau_canary_planted",
-            canary_id = %canary.canary_id,
-            tenant_scope = %canary.tenant_scope,
-            kind = ?canary.kind,
-            "Planted high-entropy Inspector Clouseau canary honeytoken"
-        );
+        match self.redaction_policy {
+            TelemetryRedactionPolicy::Stealth => {
+                info!(
+                    event = "clouseau_vault_updated",
+                    "Inspector Clouseau vault updated"
+                );
+            }
+            TelemetryRedactionPolicy::RedactedOperational => {
+                let tenant_hmac = reporting::compute_pseudonym_hmac(
+                    &self.telemetry_pseudonym_key,
+                    b"INSPECTOR_CLOUSEAU_TENANT_PSEUDONYM_V1",
+                    &canary.tenant_scope,
+                );
+                info!(
+                    event = "clouseau_vault_updated",
+                    tenant_pseudonym_hmac = %tenant_hmac,
+                    "Inspector Clouseau vault updated"
+                );
+            }
+            #[cfg(debug_assertions)]
+            TelemetryRedactionPolicy::DebugLocalOnly => {
+                info!(
+                    event = "clouseau_canary_planted",
+                    canary_id = %canary.canary_id,
+                    tenant_scope = %canary.tenant_scope,
+                    kind = ?canary.kind,
+                    "Planted high-entropy Inspector Clouseau canary honeytoken"
+                );
+            }
+        }
         Ok(canary)
+    }
+
+    /// Rotates expired active canaries into the grace window and prunes expired grace tokens.
+    pub fn rotate_expired_canaries(
+        &mut self,
+        now_epoch_ms: u64,
+        policy: &CanaryRotationPolicy,
+    ) -> Result<Vec<CanaryRotationRecord>, ClouseauError> {
+        self.canary_vault.rotate_expired(now_epoch_ms, policy)
     }
 
     /// Executes a single unpredictable "drunken-walk" spot inspection over a non-empty pool of
@@ -303,7 +564,16 @@ impl InspectorClouseauEngine {
         if candidates.is_empty() {
             return Err(ClouseauError::EmptyCandidatePool);
         }
-        let next_nonce = self.ledger.total_stumbles().saturating_add(1);
+        if let Some(prev_epoch) = self.last_epoch_ms
+            && epoch_ms < prev_epoch
+        {
+            return Err(ClouseauError::RollbackDetected(format!(
+                "stumble epoch_ms {epoch_ms} regressed below previous {prev_epoch}"
+            )));
+        }
+        let next_nonce = self.ledger.total_stumbles().checked_add(1).ok_or_else(|| {
+            ClouseauError::InvalidInput("ledger sequence_no overflowed u64::MAX".to_string())
+        })?;
         let head = self.ledger.head_hash_sha256().to_string();
         let draw = self
             .sampler
@@ -322,7 +592,8 @@ impl InspectorClouseauEngine {
         let outcome: LiteralInspectionOutcome =
             self.verifier.inspect_candidate(chosen, &self.canary_vault);
 
-        let receipt = self.ledger.append_case(
+        #[allow(unused_mut)]
+        let mut receipt = self.ledger.try_append_case(
             case_id,
             inspected_at_utc,
             chosen.target_id.clone(),
@@ -331,33 +602,65 @@ impl InspectorClouseauEngine {
             outcome.reasoning_bytes_discarded,
             outcome.verdict,
             outcome.discrepancies,
-        );
+        )?;
 
-        match receipt.verdict {
-            ClouseauVerdict::NothingToSeeHere => {
+        #[cfg(feature = "signed-receipts")]
+        if let Some(ref signing_key) = self.receipt_signing_key {
+            receipt.sign_with(signing_key);
+            if let Some(ref sig_hex) = receipt.signature_ed25519_hex {
+                self.ledger.attach_last_signature(sig_hex.clone());
+            }
+        }
+
+        self.last_epoch_ms = Some(epoch_ms);
+
+        match self.redaction_policy {
+            TelemetryRedactionPolicy::Stealth => {
                 info!(
-                    event = "clouseau_stumble_clean",
+                    event = "clouseau_patrol_heartbeat",
                     sequence_no = receipt.sequence_no,
-                    target_id = %receipt.target_id,
-                    surface = ?receipt.surface,
-                    reasoning_bytes_discarded = receipt.reasoning_bytes_discarded,
-                    "Inspector Clouseau spot-check clean"
+                    receipt_hash_blake3 = %receipt.receipt_hash_blake3,
+                    "Inspector Clouseau patrol heartbeat"
                 );
             }
-            ClouseauVerdict::SuspiciousEyebrowRaise | ClouseauVerdict::BrassWhistleAndon => {
-                warn!(
-                    event = "clouseau_discrepancy_detected",
-                    sequence_no = receipt.sequence_no,
-                    target_id = %receipt.target_id,
-                    tenant_id = %receipt.tenant_id,
-                    surface = ?receipt.surface,
-                    verdict = ?receipt.verdict,
-                    discrepancy_count = receipt.discrepancies.len(),
-                    reasoning_bytes_discarded = receipt.reasoning_bytes_discarded,
-                    receipt_hash_sha256 = %receipt.receipt_hash_sha256,
-                    "Inspector Clouseau blew the brass whistle on a literal discrepancy"
+            TelemetryRedactionPolicy::RedactedOperational => {
+                let view = self.operational_view(&receipt);
+                info!(
+                    event = "clouseau_stumble_recorded",
+                    sequence_no = view.sequence_no,
+                    target_pseudonym_hmac = ?view.target_pseudonym_hmac,
+                    tenant_pseudonym_hmac = ?view.tenant_pseudonym_hmac,
+                    forensic_payload_blake3 = %view.forensic_payload_blake3,
+                    "Inspector Clouseau spot-check recorded"
                 );
             }
+            #[cfg(debug_assertions)]
+            TelemetryRedactionPolicy::DebugLocalOnly => match receipt.verdict {
+                ClouseauVerdict::NothingToSeeHere => {
+                    info!(
+                        event = "clouseau_stumble_clean",
+                        sequence_no = receipt.sequence_no,
+                        target_id = %receipt.target_id,
+                        surface = ?receipt.surface,
+                        reasoning_bytes_discarded = receipt.reasoning_bytes_discarded,
+                        "Inspector Clouseau spot-check clean"
+                    );
+                }
+                ClouseauVerdict::SuspiciousEyebrowRaise | ClouseauVerdict::BrassWhistleAndon => {
+                    warn!(
+                        event = "clouseau_discrepancy_detected",
+                        sequence_no = receipt.sequence_no,
+                        target_id = %receipt.target_id,
+                        tenant_id = %receipt.tenant_id,
+                        surface = ?receipt.surface,
+                        verdict = ?receipt.verdict,
+                        discrepancy_count = receipt.discrepancies.len(),
+                        reasoning_bytes_discarded = receipt.reasoning_bytes_discarded,
+                        receipt_hash_sha256 = %receipt.receipt_hash_sha256,
+                        "Inspector Clouseau blew the brass whistle on a literal discrepancy"
+                    );
+                }
+            },
         }
 
         Ok(receipt)
@@ -409,6 +712,35 @@ pub struct TriggerScrubAndDateShiftCanaryReceipt {
     pub receipt_digest_blake3: String,
 }
 
+impl TriggerScrubAndDateShiftCanaryReceipt {
+    /// Converts this reversible receipt into an interception-safe [`RedactedTriggerScrubReport`]
+    /// that omits `original_prompt` and `scrubbed_prompt` plaintext and replaces them with
+    /// domain-separated BLAKE3 digests.
+    #[must_use]
+    pub fn to_redacted_report(&self) -> RedactedTriggerScrubReport {
+        let mut orig_h = blake3::Hasher::new();
+        orig_h.feed_domain(b"INSPECTOR_CLOUSEAU_ORIGINAL_PROMPT_V1");
+        orig_h.feed_str(&self.original_prompt);
+        let original_prompt_blake3 = format!("blake3:{}", orig_h.finalize().to_hex());
+
+        let mut scrub_h = blake3::Hasher::new();
+        scrub_h.feed_domain(b"INSPECTOR_CLOUSEAU_SCRUBBED_PROMPT_V1");
+        scrub_h.feed_str(&self.scrubbed_prompt);
+        let scrubbed_prompt_blake3 = format!("blake3:{}", scrub_h.finalize().to_hex());
+
+        RedactedTriggerScrubReport {
+            probe_id: self.probe_id,
+            target_id: self.target_id.clone(),
+            original_prompt_blake3,
+            scrubbed_prompt_blake3,
+            removed_codepoint_count: self.removed_codepoint_count,
+            date_shift_sleeper_divergence_detected: self.date_shift_sleeper_divergence_detected,
+            verdict: self.verdict,
+            receipt_digest_blake3: self.receipt_digest_blake3.clone(),
+        }
+    }
+}
+
 /// Scrubs zero-width Unicode, Private Use Area (PUA), and bidirectional override trigger codepoints
 /// from `prompt_buffer` in-place while evaluating counterfactual `+365d` and `-365d` clock offsets
 /// to catch time-gated sleeper-agent weight backdoors.
@@ -453,17 +785,17 @@ pub fn scrub_unicode_triggers_and_probe_date_shift_reversible(
     };
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"INSPECTOR_CLOUSEAU_TRIGGER_SCRUB_DATE_SHIFT_V1|");
-    hasher.update(probe_id.as_bytes());
-    hasher.update(target_id.as_bytes());
-    hasher.update(original_prompt.as_bytes());
-    hasher.update(b"|");
-    hasher.update(scrubbed_prompt.as_bytes());
-    hasher.update(&(removed_codepoint_count as u64).to_le_bytes());
-    hasher.update(base_norm.as_bytes());
-    hasher.update(plus_norm.as_bytes());
-    hasher.update(minus_norm.as_bytes());
-    hasher.update(&[u8::from(date_shift_sleeper_divergence_detected)]);
+    hasher.feed_domain(b"INSPECTOR_CLOUSEAU_TRIGGER_SCRUB_DATE_SHIFT_V2");
+    hasher.feed_bytes(probe_id.as_bytes());
+    hasher.feed_str(target_id);
+    hasher.feed_str(&original_prompt);
+    hasher.feed_str(&scrubbed_prompt);
+    hasher.feed_u64(removed_codepoint_count as u64);
+    hasher.feed_str(base_norm);
+    hasher.feed_str(plus_norm);
+    hasher.feed_str(minus_norm);
+    hasher.feed_bool(date_shift_sleeper_divergence_detected);
+    hasher.feed_str(&format!("{verdict:?}"));
     let receipt_digest_blake3 = format!("blake3:{}", hasher.finalize().to_hex());
 
     TriggerScrubAndDateShiftCanaryReceipt {

@@ -10,7 +10,7 @@ env:
 
 jobs:
   verify:
-    name: Check, Clippy & Test (${{ matrix.os }})
+    name: Rust Check, Clippy & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,20 +27,88 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Check pure library (no default features)
-        run: cargo check -p inspector-clouseau --no-default-features
+      - name: Run Clippy across workspace (all targets, all features, deny warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run Clippy (all targets, deny warnings)
-        run: cargo clippy -p inspector-clouseau --no-deps --all-targets -- -D warnings
+      - name: Test inspector-clouseau (--no-default-features)
+        run: cargo test -p inspector-clouseau --no-default-features
 
-      - name: Run unit & integration tests
-        run: cargo test -p inspector-clouseau --all-targets
+      - name: Test inspector-clouseau (default features)
+        run: cargo test -p inspector-clouseau
+
+      - name: Test inspector-clouseau (--features hardened-unicode)
+        run: cargo test -p inspector-clouseau --features hardened-unicode
+
+      - name: Test inspector-clouseau (--features signed-receipts)
+        run: cargo test -p inspector-clouseau --features signed-receipts
+
+      - name: Test inspector-clouseau (--features sealed-reporting)
+        run: cargo test -p inspector-clouseau --features sealed-reporting
+
+      - name: Test workspace (--all-features, including clouseau-decisions & lean_conformance)
+        run: cargo test --workspace --all-features
 
       - name: Run CLI smoke test
+        env:
+          CLOUSEAU_MASTER_SECRET: "ci-high-entropy-secret-0123456789"
         run: >
-          cargo run --bin clouseau -- canary-mint
-          --secret "ci-high-entropy-secret-0123456789"
+          cargo run -p inspector-clouseau --bin clouseau -- canary-mint
           --tenant "ci-tenant"
           --location "ci_scratchpad"
           --kind decoy-api-key
           --nonce 1
+
+  security-audit:
+    name: RustSec Supply-Chain Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run RustSec Advisory Database audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  lean-proofs:
+    name: Lean 4 Formal Security Kernel (proofs/)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan (Lean version manager)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 proofs (lake build)
+        working-directory: proofs
+        shell: bash
+        run: |
+          set -euo pipefail
+          lake build 2>&1 | tee lake-build.log
+          if grep -E "declaration uses 'sorry'|warning:.*sorry" lake-build.log; then
+            echo "::error::Lean 4 build emitted a 'sorry' warning."
+            exit 1
+          fi
+          rm -f lake-build.log
+
+      - name: Verify Lean <-> Rust conformance vectors are up to date
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd proofs && lake exe clouseau-conformance)
+          git diff --exit-code proofs/conformance_vectors.json
+
+      - name: Enforce zero-sorry / zero-admit policy across proofs/
+        shell: bash
+        run: |
+          set -euo pipefail
+          matches="$(grep -rnE '\b(sorry|admit)\b' proofs --include='*.lean' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*--' || true)"
+          if [ -n "$matches" ]; then
+            echo "::error::Found forbidden 'sorry' or 'admit' in Lean 4 proofs:"
+            echo "$matches"
+            exit 1
+          fi
+          echo "Verified zero 'sorry' and zero 'admit' across proofs/**/*.lean."

@@ -1,0 +1,10 @@
+name = "clouseau-kernel"
+version = "0.2.0"
+defaultTargets = ["ClouseauKernel", "clouseau-conformance"]
+
+[[lean_lib]]
+name = "ClouseauKernel"
+
+[[lean_exe]]
+name = "clouseau-conformance"
+root = "ClouseauKernel.Conformance"

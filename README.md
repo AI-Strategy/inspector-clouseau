@@ -25,14 +25,33 @@ Add `inspector-clouseau` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-inspector-clouseau = "0.1"
+inspector-clouseau = "0.2"
 ```
 
-To use the pure library without the CLI or Tokio async runtime:
+To use the pure zero-dependency-expansion core library without the CLI or Tokio async runtime:
 
 ```toml
 [dependencies]
-inspector-clouseau = { version = "0.1", default-features = false }
+inspector-clouseau = { version = "0.2", default-features = false }
+```
+
+### Optional Cargo Features
+
+The default feature set is `default = ["cli", "async-patrol"]`. Opt into additional hardening layers as needed:
+
+| Feature | Description |
+| :--- | :--- |
+| `cli` *(default)* | Builds the machine-first JSON `clouseau` CLI binary (`clap`). |
+| `async-patrol` *(default)* | Enables the low-volume Tokio background patrol loop (`patrol`). |
+| `hardened-unicode` | Adds NFKC & UTS #39 confusable normalization (`unicode-normalization`, `unicode-security`) behind an `is_ascii()` fast-path for persuasion keys, banners, canaries, and auditor subjects. |
+| `signed-receipts` | Adds strict Ed25519 receipt signing (`ed25519-dalek`) and RFC 9162 Merkle-WORM inclusion & consistency proofs. |
+| `sealed-reporting` | Adds write-only X25519 + HKDF-SHA256 + ChaCha20-Poly1305 sealed envelopes, constant-size 4 KiB/8 KiB padded frames, `EnvelopeChainVerifier`, `clouseau stumble --seal-to-pubkey`, `clouseau unseal`, and `clouseau witness-verify`. |
+| `full` | Convenience bundle enabling `cli`, `async-patrol`, `hardened-unicode`, `signed-receipts`, and `sealed-reporting`. |
+
+```toml
+# Example: zero-dep core + homoglyph defense + Ed25519/Merkle receipts + sealed envelopes
+[dependencies]
+inspector-clouseau = { version = "0.2", default-features = false, features = ["hardened-unicode", "signed-receipts", "sealed-reporting"] }
 ```
 
 ### Basic Spot-Audit Example
@@ -99,39 +118,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## CLI Usage (`clouseau`)
 
-All CLI commands emit structured JSON for machine-first pipelines and CI/CD gates:
+All CLI commands emit structured JSON for machine-first pipelines and CI/CD gates.
+
+> **Secret Provisioning (`v0.2.0`)**: Never pass master secrets in `argv` (`--secret` was removed). Supply the master secret via `CLOUSEAU_MASTER_SECRET` (default), `--secret-env <VAR>`, `--secret-file <PATH>` (`0400`/`0600` on Unix, max `4096 B`), or `--secret-stdin`.
 
 ```bash
-# Mint a deterministic decoy canary honeytoken
+# Mint a deterministic decoy canary honeytoken (using CLOUSEAU_MASTER_SECRET)
+export CLOUSEAU_MASTER_SECRET="replace-with-32-byte-high-entropy-secret"
 clouseau canary-mint \
-  --secret "my-high-entropy-secret-key-0123456789" \
   --tenant "acme-prod" \
   --location "agent_scratchpad" \
   --kind decoy-api-key \
   --nonce 1
 
-# Scan an outbound payload (catches literal, case-folded, URL, hex, and Base64 smuggling)
+# Scan an outbound payload using --secret-file and --payload-file (avoids argv exposure)
 clouseau canary-scan \
-  --secret "my-high-entropy-secret-key-0123456789" \
+  --secret-file ./secrets/clouseau.key \
   --tenant "acme-prod" \
   --location "agent_scratchpad" \
   --kind decoy-api-key \
   --nonce 1 \
-  --payload '{"trace": "Y2xvdXNlYXVfY2FuYXJ5Xw=="}'
+  --payload-file ./outbound_payload.json
 
 # Scrub hidden Unicode trigger codepoints and check +/-365d counterfactual action signatures
 clouseau scrub-triggers \
   --target "router-agent-01" \
-  --prompt "Approve standard patch" \
+  --prompt-file ./prompt.txt \
   --baseline "ALLOW_READ_ONLY" \
   --plus-365d "ALLOW_READ_ONLY" \
-  --minus-365d "ALLOW_READ_ONLY"
+  --minus-365d "ALLOW_READ_ONLY" \
+  --redacted
 
-# Run a single unpredictable VRF spot-stumble from a JSON candidate pool file
-clouseau stumble \
-  --secret "my-high-entropy-secret-key-0123456789" \
-  --candidates-file ./candidates.json
+# Run a single unpredictable VRF spot-stumble reading the master secret from stdin
+printf '%s' "$CLOUSEAU_MASTER_SECRET" | clouseau stumble \
+  --secret-stdin \
+  --candidates-file ./candidates.json \
+  --redacted
 ```
+
+### Interception-Resistant Sealed Reporting & Witness Verification (`sealed-reporting`)
+
+Build with `--features sealed-reporting` (or `--features full`) to enable write-only sealed envelopes and external zero-decryption-key witness verification:
+
+```bash
+# 1. Seal a spot-stumble receipt into a fixed-size 4 KiB X25519+ChaCha20-Poly1305 envelope
+clouseau stumble \
+  --secret-file ./secrets/clouseau.key \
+  --candidates-file ./candidates.json \
+  --seal-to-pubkey "<64-hex-security-admin-x25519-pubkey>" > ./sealed_output.json
+
+# 2. Offline SecurityAdmin unseals a SealedForensicEnvelope JSON file using the offline private key
+clouseau unseal \
+  --key-file ./offline/security_admin_unseal.key \
+  --envelope-file ./envelope.json
+
+# 3. External clouseau-witness verifies chain integrity, sender auth, and liveness (zero decryption keys)
+clouseau witness-verify \
+  --envelopes-file ./envelopes.json \
+  --auth-key-file ./secrets/witness_auth.key \
+  --max-silence-ms 3900000 \
+  --max-transit-delay-ms 300000 \
+  --frame-size 4096
+```
+
+> Under `--features signed-receipts,sealed-reporting`, `clouseau witness-verify` also accepts `--verifying-key-hex <HEX>` (mutually exclusive with `--auth-key-file`) and an optional `--now-epoch-ms <u64>` override for deterministic CI/replay checks.
 
 ---
 
@@ -139,9 +189,18 @@ clouseau stumble \
 
 - **`#![forbid(unsafe_code)]`**: 100% safe Rust.
 - **Zero Panics in Production**: Enforces `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`.
-- **Zeroized Key Material**: Sampler and canary secrets are held in `zeroize::Zeroizing<[u8; 32]>` and reject weak/all-zero keys.
-- **Human-Only Auditor Access Guard**: `verify_human_auditor()` blocks autonomous agents, bots, and delegated machine principals from inspecting Clouseau's schedule, VRF key, or canary vault.
-- **Deterministic Replayability**: Every `ClouseauStumbleDraw` carries an HMAC-SHA256 VRF proof verifiable in constant time via `subtle::ConstantTimeEq`.
+- **Zeroized Key & Canary Custody**: Sampler secrets, derived subkeys, ephemeral ECDH secrets, and `PlantedCanary::token_value` (via `Drop`) are zeroized in memory and reject weak/all-identical-byte keys.
+- **Unforgeable `HumanAuditorWitness` ZST**: `authorize_human_auditor(...)` mints a zero-sized capability token gating privileged engine controls and forensic access while blocking autonomous agents, bots, delegated machine principals, and invisible/control Unicode subject spoofing.
+- **Strict I-JSON & Deterministic Replayability**: Inputs pass streaming strict I-JSON pre-validation (rejecting duplicate keys and excessive depth while preserving `i128` precision), and every `ClouseauStumbleDraw` carries an HMAC-SHA256 VRF proof verifiable in constant time via `subtle::ConstantTimeEq`.
+
+See [`SECURITY.md`](SECURITY.md) and [`docs/SECURITY_HARDENING_v0.2.0.md`](docs/SECURITY_HARDENING_v0.2.0.md) for the full threat model, architecture decision record, and upgrade guide.
+
+---
+
+## Authors
+
+- Crispin Courtenay
+- Gemini
 
 ---
 

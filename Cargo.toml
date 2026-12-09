@@ -14,19 +14,35 @@ categories = ["cryptography", "security", "development-tools"]
 default = ["cli", "async-patrol"]
 cli = ["dep:clap"]
 async-patrol = ["dep:tokio"]
+hardened-unicode = ["dep:unicode-normalization", "dep:unicode-security"]
+signed-receipts = ["dep:ed25519-dalek"]
+sealed-reporting = ["dep:x25519-dalek", "dep:chacha20poly1305", "dep:hkdf", "dep:rand_core"]
+full = ["cli", "async-patrol", "hardened-unicode", "signed-receipts", "sealed-reporting"]
 
 [[bin]]
 name = "clouseau"
 path = "src/bin/clouseau.rs"
 required-features = ["cli"]
 
+[[example]]
+name = "low_volume_patrol"
+required-features = ["async-patrol"]
+
+[[example]]
+name = "security_benchmark"
+required-features = ["full"]
+
 [dependencies]
 base64 = "0.23"
 blake3 = "1.8"
+chacha20poly1305 = { version = "0.10", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"], optional = true }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "zeroize"], optional = true }
 hex = "0.4"
+hkdf = { version = "0.13", optional = true }
 hmac = "0.13"
+rand_core = { version = "0.6", features = ["getrandom"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11"
@@ -34,10 +50,14 @@ subtle = "2.6"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync"], optional = true }
 tracing = "0.1"
+unicode-normalization = { version = "0.1", optional = true }
+unicode-security = { version = "0.1", optional = true }
 uuid = { version = "1.29", features = ["v4", "serde"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"], optional = true }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
+proptest = "1.6"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "test-util"] }
 
 [lints.rust]
@@ -46,3 +66,7 @@ unsafe_code = "forbid"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[workspace]
+members = [".", "crates/clouseau-decisions"]
+resolver = "3"

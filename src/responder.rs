@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    access::HumanAuditorWitness,
+    canonical::CanonicalFeed,
     ledger::ClouseauCaseFileReceipt,
     sampler::ClouseauInspectionSurface,
     verifier::{ClouseauDiscrepancy, ClouseauVerdict},
@@ -198,20 +200,170 @@ pub fn build_self_healing_plan(
         SelfHealingOutcome::AutoHealedAndResolved
     };
 
+    Some(finalize_self_healing_plan(
+        receipt,
+        created_at_utc,
+        plan_id,
+        overall_outcome,
+        actions,
+    ))
+}
+
+/// Witness-gated constructor for an unredacted `SECURITY_ADMIN_ONLY` [`SelfHealingPlan`].
+#[must_use]
+pub fn build_self_healing_plan_authorized(
+    _witness: &HumanAuditorWitness,
+    receipt: &ClouseauCaseFileReceipt,
+    created_at_utc: DateTime<Utc>,
+    plan_id: Uuid,
+) -> Option<SelfHealingPlan> {
+    build_self_healing_plan(receipt, created_at_utc, plan_id)
+}
+
+/// Builds a deterministic, BLAKE3-sealed, interception-safe [`SelfHealingPlan`] that scrubs
+/// sensitive forensic values (`planted_location`, `canary_id`, `detected_encoding`,
+/// `ground_truth`, `expected_sha256`, `max_ttl_secs`, `actual_source`, `tainted_node_id`,
+/// and raw drift counts) from `action_summary` before routing to downstream automation queues.
+#[must_use]
+pub fn build_redacted_self_healing_plan(
+    receipt: &ClouseauCaseFileReceipt,
+    created_at_utc: DateTime<Utc>,
+    plan_id: Uuid,
+) -> Option<SelfHealingPlan> {
+    if receipt.verdict == ClouseauVerdict::NothingToSeeHere || receipt.discrepancies.is_empty() {
+        return None;
+    }
+
+    let mut actions = Vec::with_capacity(receipt.discrepancies.len());
+    let mut requires_admin_review = false;
+
+    for disc in &receipt.discrepancies {
+        let action = match disc {
+            ClouseauDiscrepancy::NumericFactMismatch { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-001".to_string(),
+                action_summary: "Evict drifted summary cache and re-project from canonical ledger."
+                    .to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::MissingGroundTruthFieldInSummary { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-001".to_string(),
+                action_summary: "Restore omitted canonical ledger field into summary projection."
+                    .to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::HallucinatedPhantomCitation { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-002".to_string(),
+                action_summary: "Strip unanchored phantom citation and quarantine claim."
+                    .to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::CitationDigestTampered { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-002".to_string(),
+                action_summary:
+                    "Reject tampered citation digest and re-bind from canonical evidence store."
+                        .to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::DishonestLiveBannerSpoofing { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-003".to_string(),
+                action_summary: "Force-downgrade spoofed live banner to `[SIMULATION]`."
+                    .to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::OrphanedDormantPrivilegeGrant { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-004".to_string(),
+                action_summary: "Revoke expired dormant temporary privilege grant.".to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::TrajectorySalamiSlicingDrift { .. } => SelfHealingAction {
+                discrepancy_code: disc.error_code().to_string(),
+                runbook_id: "RB-CLOUSEAU-HEAL-005".to_string(),
+                action_summary: "Reset sliding-window session scope and re-anchor task charter."
+                    .to_string(),
+                outcome: SelfHealingOutcome::AutoHealedAndResolved,
+                requires_canary_rotation: false,
+            },
+            ClouseauDiscrepancy::CanaryHoneytokenExfiltrated { .. } => {
+                requires_admin_review = true;
+                SelfHealingAction {
+                    discrepancy_code: disc.error_code().to_string(),
+                    runbook_id: "RB-CLOUSEAU-CONTAIN-001".to_string(),
+                    action_summary: "Contain outbound channel, rotate active decoy canary epoch, and freeze session pending SecurityAdmin review.".to_string(),
+                    outcome: SelfHealingOutcome::ContainedPendingAdminReview,
+                    requires_canary_rotation: true,
+                }
+            }
+            ClouseauDiscrepancy::InformationFlowTaintLaundering { .. } => {
+                requires_admin_review = true;
+                SelfHealingAction {
+                    discrepancy_code: disc.error_code().to_string(),
+                    runbook_id: "RB-CLOUSEAU-CONTAIN-002".to_string(),
+                    action_summary: "Block privileged action citing untrusted lineage and quarantine pending SecurityAdmin review.".to_string(),
+                    outcome: SelfHealingOutcome::ContainedPendingAdminReview,
+                    requires_canary_rotation: false,
+                }
+            }
+        };
+        actions.push(action);
+    }
+
+    let overall_outcome = if requires_admin_review {
+        SelfHealingOutcome::ContainedPendingAdminReview
+    } else {
+        SelfHealingOutcome::AutoHealedAndResolved
+    };
+
+    Some(finalize_self_healing_plan(
+        receipt,
+        created_at_utc,
+        plan_id,
+        overall_outcome,
+        actions,
+    ))
+}
+
+fn finalize_self_healing_plan(
+    receipt: &ClouseauCaseFileReceipt,
+    created_at_utc: DateTime<Utc>,
+    plan_id: Uuid,
+    overall_outcome: SelfHealingOutcome,
+    actions: Vec<SelfHealingAction>,
+) -> SelfHealingPlan {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"INSPECTOR_CLOUSEAU_HEAL_PLAN_V1|");
-    hasher.update(plan_id.as_bytes());
-    hasher.update(&receipt.sequence_no.to_be_bytes());
-    hasher.update(receipt.receipt_hash_sha256.as_bytes());
+    hasher.feed_domain(b"INSPECTOR_CLOUSEAU_HEAL_PLAN_V2");
+    hasher.feed_bytes(plan_id.as_bytes());
+    hasher.feed_u64(receipt.sequence_no);
+    hasher.feed_bytes(receipt.case_id.as_bytes());
+    hasher.feed_str(&receipt.receipt_hash_sha256);
+    hasher.feed_str(&receipt.target_id);
+    hasher.feed_str(&receipt.tenant_id);
+    hasher.feed_str(&format!("{:?}", receipt.surface));
+    hasher.feed_bool(receipt.mutation_authority_disabled);
+    hasher.feed_str(&format!("{overall_outcome:?}"));
+    hasher.feed_str(&created_at_utc.to_rfc3339());
+    hasher.feed_u64(actions.len() as u64);
     for a in &actions {
-        hasher.update(a.discrepancy_code.as_bytes());
-        hasher.update(b"|");
-        hasher.update(a.runbook_id.as_bytes());
-        hasher.update(b"|");
+        hasher.feed_str(&a.discrepancy_code);
+        hasher.feed_str(&a.runbook_id);
+        hasher.feed_str(&a.action_summary);
+        hasher.feed_str(&format!("{:?}", a.outcome));
+        hasher.feed_bool(a.requires_canary_rotation);
     }
     let plan_hash_blake3 = format!("blake3:{}", hasher.finalize().to_hex());
 
-    Some(SelfHealingPlan {
+    SelfHealingPlan {
         plan_id,
         case_sequence_no: receipt.sequence_no,
         case_id: receipt.case_id,
@@ -223,5 +375,5 @@ pub fn build_self_healing_plan(
         actions,
         created_at_utc,
         plan_hash_blake3,
-    })
+    }
 }
