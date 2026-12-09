@@ -69,6 +69,23 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
 
+  coverage:
+    name: LLVM Source-Based Coverage Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with llvm-tools-preview
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Run workspace coverage gate (>= 85% lines)
+        run: cargo llvm-cov --workspace --all-features --fail-under-lines 85
+
   lean-proofs:
     name: Lean 4 Formal Security Kernel (proofs/)
     runs-on: ubuntu-latest

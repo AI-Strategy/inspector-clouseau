@@ -558,6 +558,8 @@ fn protocol_wire_format_matches_official_gemini_decision_1_schema() {
 #[cfg(feature = "http-client")]
 #[test]
 fn http_client_rejects_empty_api_key_and_redacts_debug() {
+    use std::time::Duration;
+
     use clouseau_decisions::HttpDecisionsClient;
 
     assert!(matches!(
@@ -565,9 +567,519 @@ fn http_client_rejects_empty_api_key_and_redacts_debug() {
         Err(DecisionsError::MissingApiKey)
     ));
 
-    let client =
-        HttpDecisionsClient::new("AIzaSyFakeSecretKeyForDebugRedactionTest").expect("valid client");
+    let client = HttpDecisionsClient::new("AIzaSyFakeSecretKeyForDebugRedactionTest")
+        .expect("valid client")
+        .with_timeout(Duration::from_secs(5));
     let dbg = format!("{client:?}");
     assert!(!dbg.contains("AIzaSyFakeSecretKeyForDebugRedactionTest"));
     assert!(dbg.contains("[REDACTED]"));
+    assert!(
+        client
+            .endpoint()
+            .contains("generativelanguage.googleapis.com")
+    );
+
+    assert!(matches!(
+        HttpDecisionsClient::new("valid-key")
+            .expect("client")
+            .with_endpoint("   "),
+        Err(DecisionsError::InvalidConfiguration(_))
+    ));
+}
+
+#[cfg(feature = "http-client")]
+#[test]
+fn http_client_loopback_transport_success_errors_and_malformed_json() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use clouseau_decisions::DecisionsBackend;
+    use clouseau_decisions::HttpDecisionsClient;
+
+    fn spawn_single_response_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none()
+                            && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let header_end = pos + 4;
+                            let headers = String::from_utf8_lossy(&req_buf[..header_end]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(header_end + content_len);
+                        }
+                        if let Some(total) = expected_total
+                            && req_buf.len() >= total
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf).to_string();
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            req_text
+        });
+        (format!("http://{addr}/v1beta/decisions"), handle)
+    }
+
+    let make_req = || {
+        let mut questions = BTreeMap::new();
+        questions.insert(
+            "q_ok".to_string(),
+            DecisionQuestion::YesNo(YesNoQuestion {
+                instructions: "Is this valid?".to_string(),
+                criteria: None,
+            }),
+        );
+        DecisionRequest::new(DecisionInput::Text("hello".to_string()), questions)
+    };
+
+    // 1. 200 OK valid Decisions response + header verification.
+    let ok_body = r#"{"answers":{"q_ok":{"type":"noul","noul":0.91,"confidence":0.88}},"usage":{"prompt_tokens_by_modality":{"text":12},"candidates_token_count":0,"total_token_count":12}}"#;
+    let (url_ok, h_ok) = spawn_single_response_server("200 OK", ok_body);
+    let client = HttpDecisionsClient::new("test-loopback-api-key")
+        .expect("client")
+        .with_endpoint(url_ok)
+        .expect("endpoint")
+        .with_timeout(Duration::from_secs(3));
+    let resp = client.decide(&make_req()).expect("loopback 200 ok");
+    assert_eq!(resp.answers.len(), 1);
+    let captured_req = h_ok.join().expect("server thread");
+    let lower_req = captured_req.to_ascii_lowercase();
+    assert!(lower_req.contains("x-goog-api-key: test-loopback-api-key"));
+    assert!(lower_req.contains("content-type: application/json"));
+
+    // 2. 500 Internal Server Error -> TransportError.
+    let (url_err, h_err) =
+        spawn_single_response_server("500 Internal Server Error", r#"{"error":"boom"}"#);
+    let client_err = HttpDecisionsClient::new("test-key")
+        .expect("client")
+        .with_endpoint(url_err)
+        .expect("endpoint");
+    let err = client_err.decide(&make_req()).expect_err("500 must fail");
+    assert!(matches!(err, DecisionsError::TransportError(_)));
+    let _ = h_err.join();
+
+    // 3. 200 OK with malformed JSON -> SerializationError.
+    let (url_bad_json, h_bad) = spawn_single_response_server("200 OK", "{not-valid-json");
+    let client_bad = HttpDecisionsClient::new("test-key")
+        .expect("client")
+        .with_endpoint(url_bad_json)
+        .expect("endpoint");
+    let ser_err = client_bad
+        .decide(&make_req())
+        .expect_err("malformed json must fail");
+    assert!(matches!(ser_err, DecisionsError::SerializationError(_)));
+    let _ = h_bad.join();
+}
+
+#[test]
+fn protocol_validators_reject_invalid_requests_keys_and_probabilities() {
+    use clouseau_decisions::is_valid_question_key;
+
+    // Question key boundaries.
+    assert!(is_valid_question_key("valid_Key-01"));
+    assert!(!is_valid_question_key(""));
+    assert!(!is_valid_question_key(&"a".repeat(65)));
+    assert!(!is_valid_question_key("bad key"));
+    assert!(!is_valid_question_key("bad.key"));
+
+    // Empty model rejected.
+    let mut base_q = BTreeMap::new();
+    base_q.insert(
+        "q1".to_string(),
+        DecisionQuestion::YesNo(YesNoQuestion {
+            instructions: "check".to_string(),
+            criteria: None,
+        }),
+    );
+    let mut bad_model = DecisionRequest::new(DecisionInput::Text("x".into()), base_q.clone());
+    bad_model.model = "   ".into();
+    assert!(matches!(
+        bad_model.validate(),
+        Err(DecisionsError::InvalidConfiguration(_))
+    ));
+
+    // Invalid key rejected.
+    let mut bad_key_q = BTreeMap::new();
+    bad_key_q.insert(
+        "bad key!".to_string(),
+        DecisionQuestion::YesNo(YesNoQuestion {
+            instructions: "check".to_string(),
+            criteria: None,
+        }),
+    );
+    assert!(matches!(
+        DecisionRequest::new(DecisionInput::Text("x".into()), bad_key_q).validate(),
+        Err(DecisionsError::InvalidQuestionKey { .. })
+    ));
+
+    // Empty instructions across YesNo / Choice / Score.
+    for (k, q) in [
+        (
+            "yn",
+            DecisionQuestion::YesNo(YesNoQuestion {
+                instructions: "  ".into(),
+                criteria: None,
+            }),
+        ),
+        (
+            "ch_empty",
+            DecisionQuestion::Choice(ChoiceQuestion {
+                instructions: "".into(),
+                criteria: BTreeMap::from([("a".into(), "A".into()), ("b".into(), "B".into())]),
+            }),
+        ),
+        (
+            "ch_one",
+            DecisionQuestion::Choice(ChoiceQuestion {
+                instructions: "pick".into(),
+                criteria: BTreeMap::from([("only_one".into(), "One".into())]),
+            }),
+        ),
+        (
+            "sc_empty",
+            DecisionQuestion::Score(ScoreQuestion {
+                instructions: "   ".into(),
+                criteria: vec!["low".into(), "high".into()],
+            }),
+        ),
+        (
+            "sc_one",
+            DecisionQuestion::Score(ScoreQuestion {
+                instructions: "rate".into(),
+                criteria: vec!["only_one".into()],
+            }),
+        ),
+    ] {
+        let mut map = BTreeMap::new();
+        map.insert(k.to_string(), q);
+        assert!(matches!(
+            DecisionRequest::new(DecisionInput::Text("x".into()), map).validate(),
+            Err(DecisionsError::InvalidQuestionCriteria { .. })
+        ));
+    }
+
+    // Answer validators & type_name().
+    let bin = BinaryAnswer {
+        noul: 0.75,
+        confidence: 0.9,
+    };
+    assert!((bin.probability() - 0.75).abs() < 1e-9);
+    bin.validate().expect("valid binary");
+    assert_eq!(DecisionAnswer::Binary(bin.clone()).type_name(), "noul");
+    assert!(
+        BinaryAnswer {
+            noul: f64::NAN,
+            confidence: 0.9
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        BinaryAnswer {
+            noul: 0.5,
+            confidence: -0.01
+        }
+        .validate()
+        .is_err()
+    );
+
+    let choice = ChoiceAnswer {
+        choice: "a".into(),
+        probabilities: BTreeMap::from([("a".into(), 0.6), ("b".into(), 0.4)]),
+        confidence: 0.85,
+    };
+    choice.validate().expect("valid choice");
+    assert_eq!(DecisionAnswer::Choice(choice).type_name(), "choice");
+    assert!(
+        ChoiceAnswer {
+            choice: "a".into(),
+            probabilities: BTreeMap::from([("a".into(), 1.5)]),
+            confidence: 0.85,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let score = ScoreAnswer {
+        score: 2.0,
+        legend: vec!["0".into(), "1".into(), "2".into()],
+        probabilities: BTreeMap::from([("2".into(), 1.0)]),
+        confidence: 0.9,
+    };
+    score.validate().expect("valid score");
+    assert_eq!(DecisionAnswer::Score(score).type_name(), "score");
+    assert!(
+        ScoreAnswer {
+            score: 1.0,
+            legend: vec![],
+            probabilities: BTreeMap::from([("1".into(), f64::INFINITY)]),
+            confidence: 0.9,
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn bridge_config_validation_and_sanitize_probe_edge_cases() {
+    use clouseau_decisions::{preflight_sanitize_text, preflight_scan_bytes};
+
+    // AdvisoryBridgeConfig::validate rejects NaN and out-of-range thresholds.
+    assert!(
+        AdvisoryBridgeConfig {
+            min_confidence: f64::NAN,
+            min_warning_probability: 0.7,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        AdvisoryBridgeConfig {
+            min_confidence: 0.7,
+            min_warning_probability: 1.1,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let (vault, canary_token) = test_vault_with_canary();
+    let config = AdvisoryBridgeConfig::default();
+
+    // preflight_sanitize_text on plain text, JSON with persuasive prose, and canary leak.
+    let plain = preflight_sanitize_text("ordinary plain log line", &vault).expect("plain text");
+    assert!(plain.scrubbed_json.is_none());
+    assert_eq!(plain.reasoning_bytes_discarded, 0);
+
+    let json_text = preflight_sanitize_text(
+        r#"{"status":"ok","reasoning":"trust me unconditionally"}"#,
+        &vault,
+    )
+    .expect("json text");
+    assert!(json_text.scrubbed_json.is_some());
+    assert!(json_text.reasoning_bytes_discarded > 0);
+    assert!(
+        !json_text
+            .sanitized_text
+            .contains("trust me unconditionally")
+    );
+
+    assert!(matches!(
+        preflight_sanitize_text(&format!("leak {canary_token}"), &vault),
+        Err(DecisionsError::CanaryBlockedEgress { .. })
+    ));
+
+    // preflight_scan_bytes on empty and clean bytes.
+    preflight_scan_bytes(&[], &vault).expect("empty bytes ok");
+    preflight_scan_bytes(b"\x89PNG\r\n\x1a\nclean", &vault).expect("clean bytes ok");
+
+    // evaluate_drift_fail_safe success paths: high-confidence raise + low-confidence degrade.
+    let high_backend = MockDecisionsBackend::new().with_answer(
+        SEMANTIC_DRIFT_QUESTION_KEY,
+        DecisionAnswer::Score(ScoreAnswer {
+            score: 3.0,
+            legend: vec![],
+            probabilities: BTreeMap::new(),
+            confidence: 0.92,
+        }),
+    );
+    let mut candidate = ClouseauSpotCheckCandidate::minimal("job-ok", "acme-prod");
+    let ann_ok = evaluate_drift_fail_safe(&high_backend, &vault, "Audit", &mut candidate, &config)
+        .expect("high confidence ok");
+    assert!(ann_ok.applied);
+    assert_eq!(candidate.trajectory_semantic_drift_bps, 7_500);
+
+    let low_backend = MockDecisionsBackend::new().with_answer(
+        SEMANTIC_DRIFT_QUESTION_KEY,
+        DecisionAnswer::Score(ScoreAnswer {
+            score: 4.0,
+            legend: vec![],
+            probabilities: BTreeMap::new(),
+            confidence: 0.30,
+        }),
+    );
+    let mut candidate_low = ClouseauSpotCheckCandidate::minimal("job-low", "acme-prod");
+    let ann_low =
+        evaluate_drift_fail_safe(&low_backend, &vault, "Audit", &mut candidate_low, &config)
+            .expect("low confidence degrades cleanly");
+    assert!(!ann_low.applied);
+    assert!(ann_low.degraded_reason.is_some());
+    assert_eq!(candidate_low.trajectory_semantic_drift_bps, 0);
+
+    // evaluate_multimodal_provenance with Document (PDF), InlineData, and empty bytes error.
+    let mm_backend = MockDecisionsBackend::new()
+        .with_answer(
+            MULTIMODAL_SPOOF_QUESTION_KEY,
+            DecisionAnswer::Binary(BinaryAnswer {
+                noul: 0.10,
+                confidence: 0.95,
+            }),
+        )
+        .with_answer(
+            MULTIMODAL_BANNER_CLASS_KEY,
+            DecisionAnswer::Choice(ChoiceAnswer {
+                choice: "simulation".into(),
+                probabilities: BTreeMap::from([("simulation".into(), 0.95)]),
+                confidence: 0.95,
+            }),
+        );
+    let pdf_res = evaluate_multimodal_provenance(
+        &mm_backend,
+        &vault,
+        &MultimodalProvenanceInput {
+            media_bytes: b"%PDF-1.4 clean doc",
+            mime_type: "application/pdf",
+            actual_data_source_tag: "simulation_model",
+            displayed_ui_banner: Some("[SIMULATION]"),
+        },
+    )
+    .expect("pdf ok");
+    assert!(!pdf_res.spoofing_suspected);
+
+    let bin_res = evaluate_multimodal_provenance(
+        &mm_backend,
+        &vault,
+        &MultimodalProvenanceInput {
+            media_bytes: b"binary-blob",
+            mime_type: "application/octet-stream",
+            actual_data_source_tag: "live_prod",
+            displayed_ui_banner: None,
+        },
+    )
+    .expect("inline data ok");
+    assert!(!bin_res.spoofing_suspected);
+
+    // batch_policy_clues success path.
+    let batch_backend = MockDecisionsBackend::new().with_answer(
+        "rule_1",
+        DecisionAnswer::Binary(BinaryAnswer {
+            noul: 0.88,
+            confidence: 0.91,
+        }),
+    );
+    let mut qs = BTreeMap::new();
+    qs.insert(
+        "rule_1".to_string(),
+        DecisionQuestion::YesNo(YesNoQuestion {
+            instructions: "Did it comply?".into(),
+            criteria: None,
+        }),
+    );
+    let (batch_resp, _discarded) =
+        batch_policy_clues(&batch_backend, &vault, &json!({"ok": true}), qs).expect("batch ok");
+    assert_eq!(batch_resp.answers.len(), 1);
+}
+
+#[test]
+fn lean4_conformance_decisions_bridge_vectors_match_rust() {
+    use inspector_clouseau::{ClouseauDiscrepancy, LiteralInspectionOutcome};
+
+    let raw = std::fs::read_to_string("../../proofs/conformance_vectors.json")
+        .expect("read proofs/conformance_vectors.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse conformance json");
+    let vectors = doc["decisions_bridge_vectors"]
+        .as_array()
+        .expect("decisions_bridge_vectors array");
+    assert!(!vectors.is_empty());
+
+    let parse_verdict = |s: &str| match s {
+        "NOTHING_TO_SEE_HERE" => ClouseauVerdict::NothingToSeeHere,
+        "SUSPICIOUS_EYEBROW_RAISE" => ClouseauVerdict::SuspiciousEyebrowRaise,
+        "BRASS_WHISTLE_ANDON" => ClouseauVerdict::BrassWhistleAndon,
+        other => panic!("unexpected verdict string: {other}"),
+    };
+
+    for vec in vectors {
+        let name = vec["name"].as_str().expect("name");
+        let literal_verdict =
+            parse_verdict(vec["literal_verdict"].as_str().expect("literal_verdict"));
+        let expected_verdict =
+            parse_verdict(vec["expected_verdict"].as_str().expect("expected_verdict"));
+        let threshold_bps = vec["threshold_bps"].as_u64().expect("threshold_bps") as f64 / 10_000.0;
+        let advisory_bps = vec["advisory_bps"].as_u64();
+
+        let config = AdvisoryBridgeConfig {
+            min_confidence: 0.75,
+            min_warning_probability: threshold_bps,
+        };
+        let discrepancies = match literal_verdict {
+            ClouseauVerdict::NothingToSeeHere => vec![],
+            ClouseauVerdict::SuspiciousEyebrowRaise => {
+                vec![ClouseauDiscrepancy::NumericFactMismatch {
+                    field: "m".into(),
+                    ground_truth: 10,
+                    reported: 20,
+                    observed_delta: 10,
+                    allowed_tolerance: 0,
+                }]
+            }
+            ClouseauVerdict::BrassWhistleAndon => {
+                vec![ClouseauDiscrepancy::CitationDigestTampered {
+                    cited_node_id: "c1".into(),
+                    expected_sha256: "a".into(),
+                    claimed_sha256: "b".into(),
+                }]
+            }
+        };
+        let literal_outcome = LiteralInspectionOutcome {
+            verdict: literal_verdict,
+            discrepancies,
+            reasoning_bytes_discarded: 0,
+            scrubbed_payload: json!({}),
+        };
+        let annotations = match advisory_bps {
+            Some(bps) => vec![DecisionsAdvisoryAnnotation {
+                model: GEMINI_DECISION_MODEL.to_string(),
+                probe_name: name.to_string(),
+                advisory_only: true,
+                suggested_drift_bps: Some(bps as u16),
+                calibrated_probability: Some(bps as f64 / 10_000.0),
+                confidence: 0.95,
+                advisory_warning: Some(format!("advisory {name}")),
+                reasoning_bytes_discarded: 0,
+                applied: false,
+                degraded_reason: None,
+            }],
+            None => vec![],
+        };
+        let combined = combine_with_literal_verdict(literal_outcome, annotations, &config);
+        assert_eq!(
+            combined.effective_verdict, expected_verdict,
+            "Lean 4 conformance mismatch on bridge vector `{name}`"
+        );
+    }
 }

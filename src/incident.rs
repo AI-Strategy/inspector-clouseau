@@ -571,4 +571,57 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         Ok(())
     }
+
+    #[test]
+    fn jsonl_sink_path_accessor_and_io_error_on_directory_path() -> Result<(), ClouseauError> {
+        let dir = std::env::temp_dir().join(format!("clouseau-incident-dir-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| ClouseauError::InvalidInput(e.to_string()))?;
+
+        let sink = JsonlSharedIncidentSink::new(&dir);
+        assert_eq!(sink.path(), dir.as_path());
+
+        let mut engine = InspectorClouseauEngine::from_master_secret(TEST_SECRET)?;
+        let mut cand = ClouseauSpotCheckCandidate::minimal("io-err-target", "acme");
+        cand.trajectory_distinct_domains = 9;
+        let receipt = engine.stumble_and_inspect(&[cand], 1000, Utc::now(), Uuid::new_v4())?;
+
+        // Opening a directory as an append file must return a clean InvalidInput error.
+        let ann_err = sink.emit_annotation(&OtelRegionAnnotation::from_receipt(&receipt));
+        assert!(ann_err.is_err());
+
+        if let Some(env) = SharedIncidentEnvelope::from_receipt(&receipt, Uuid::new_v4()) {
+            let inc_err = sink.emit_incident(&env);
+            assert!(inc_err.is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn from_receipt_handles_missing_escalation_alert_and_s1_routing() -> Result<(), ClouseauError> {
+        let mut engine = InspectorClouseauEngine::from_master_secret(TEST_SECRET)?;
+        let mut cand = ClouseauSpotCheckCandidate::minimal("no-alert-target", "acme");
+        cand.trajectory_distinct_domains = 9;
+        let mut receipt = engine.stumble_and_inspect(&[cand], 1000, Utc::now(), Uuid::new_v4())?;
+        // Simulate a non-clean receipt whose optional escalation_alert was omitted.
+        receipt.escalation_alert = None;
+
+        let Some(mut env) = SharedIncidentEnvelope::from_receipt(&receipt, Uuid::new_v4()) else {
+            panic!("expected incident envelope for non-clean receipt");
+        };
+        assert!(env.diagnostic_fingerprint.is_none());
+        assert!(env.summary.contains("SuspiciousEyebrowRaise"));
+
+        // S1SevereSafety routes to operational_sink (not urgent_sink).
+        env.severity = AlertSeverity::S1SevereSafety;
+        let routed = SeverityRoutedIncidentSink::new(
+            InMemorySharedIncidentSink::new(),
+            InMemorySharedIncidentSink::new(),
+        );
+        routed.emit_incident(&env)?;
+        assert_eq!(routed.urgent_sink().incidents()?.len(), 0);
+        assert_eq!(routed.operational_sink().incidents()?.len(), 1);
+        Ok(())
+    }
 }

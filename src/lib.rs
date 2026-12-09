@@ -58,6 +58,7 @@
 pub mod access;
 pub mod canaries;
 pub mod canonical;
+pub mod clues;
 pub mod drill;
 #[cfg(feature = "sealed-reporting")]
 pub mod envelope;
@@ -66,13 +67,16 @@ pub mod json_strict;
 pub mod ledger;
 #[cfg(feature = "signed-receipts")]
 pub mod merkle;
+pub mod outliers;
 #[cfg(feature = "async-patrol")]
 pub mod patrol;
 pub mod reporting;
 pub mod responder;
 pub mod sampler;
+pub mod sensor;
 #[cfg(feature = "signed-receipts")]
 pub mod signing;
+pub mod storage;
 #[cfg(feature = "hardened-unicode")]
 pub mod unicode_norm;
 pub mod verifier;
@@ -93,6 +97,12 @@ pub use canaries::{
     DEFAULT_MAX_CANARY_SCAN_BYTES, PlantedCanary,
 };
 pub use canonical::{CanonicalFeed, DualHasher, ct_eq_digest_ignore_ascii_case};
+pub use clues::{
+    BoundedClueGraph, BoundedClueWindow, ClueCorrelationSnapshot, ClueEntityKey, ClueGraphConfig,
+    CluePruneReport, HybridWalkMode, HybridWalkSelection, MAX_CLUE_RISK_BPS,
+    MIN_UNGUIDED_CHAOS_FLOOR_BPS, WeakClue, clue_verdict_of_score, correlate_with_literal,
+    verdict_join,
+};
 pub use drill::{CatoDrillCaseResult, CatoDrillReport, CatoDrillScenario, run_cato_surprise_drill};
 #[cfg(feature = "sealed-reporting")]
 pub use envelope::{
@@ -120,6 +130,11 @@ pub use merkle::{
     MerkleConsistencyProof, MerkleInclusionProof, MerkleTreeHead, MerkleWormTree, merkle_leaf_hash,
     merkle_node_hash, verify_consistency_proof, verify_inclusion_proof,
 };
+pub use outliers::{
+    CardinalityBurstDetector, DEFAULT_CARDINALITY_BURST_MULTIPLIER_BPS, DEFAULT_MAD_MULTIPLIER_BPS,
+    MIN_NUMERIC_OUTLIER_SAMPLES, NumericOutlierDetector, OutlierFinding, OutlierKind,
+    QuietHourActivityDetector,
+};
 #[cfg(all(feature = "async-patrol", feature = "sealed-reporting"))]
 pub use patrol::spawn_sealed_low_volume_patrol;
 #[cfg(feature = "async-patrol")]
@@ -139,8 +154,14 @@ pub use sampler::{
     KeyedDrunkenWalkSampler, MIN_LOW_VOLUME_BASE_DELAY_MS, SamplerCheckpoint, StumbleOracle,
     compute_chaos_patrol_delay_ms, compute_low_volume_patrol_delay_ms, perturbed_surface_weights,
 };
+pub use sensor::{
+    ClueObservation, ClueSensor, CoreSecurityClaim, CoreSecurityReconciliationSensor,
+    DEFAULT_MAX_TAIL_BYTES, DEFAULT_SUSPICIOUS_AUDIT_MARKERS, FileHashDriftSensor,
+    JsonlAuditTailSensor, MAX_OBSERVATION_WEIGHT_BPS, MAX_WATCHED_FILE_BYTES, SensorQuery,
+};
 #[cfg(feature = "signed-receipts")]
 pub use signing::{ReceiptSigningKey, ReceiptVerifyingKey};
+pub use storage::{InMemoryWormStore, JsonlFsyncWormStore, WormLedgerStore};
 #[cfg(feature = "hardened-unicode")]
 pub use unicode_norm::{normalize_ascii_lower_for_security, normalize_for_security_comparison};
 pub use verifier::{

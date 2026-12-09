@@ -931,4 +931,237 @@ mod sealed_cli_tests {
         assert_eq!(json["envelopes_verified"], 2);
         assert_eq!(json["liveness_verdict"]["status"], "HEALTHY");
     }
+
+    #[test]
+    fn stumble_sealed_and_unseal_round_trip_and_witness_auth_key_errors() {
+        let unseal_key = SecurityAdminUnsealKey::from_bytes(test_unseal_key_bytes()).unwrap();
+        let admin_pk_hex = unseal_key.public_key().unwrap().to_hex();
+        let unseal_key_file =
+            TempFileGuard::write("unseal_secret", &hex::encode(test_unseal_key_bytes()));
+
+        let mut candidate = ClouseauSpotCheckCandidate::minimal("sealed-job-1", "tenant-seal");
+        candidate.trajectory_distinct_domains = 10;
+        let candidates_file = TempFileGuard::write(
+            "sealed_cands",
+            &serde_json::to_string_pretty(&vec![candidate]).unwrap(),
+        );
+
+        // 1. Stumble with --seal-to-pubkey emits a SealedForensicEnvelope.
+        let stumble_out = clouseau_cmd()
+            .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+            .args([
+                "stumble",
+                "--candidates-file",
+                candidates_file.path().to_str().unwrap(),
+                "--seal-to-pubkey",
+                &admin_pk_hex,
+            ])
+            .output()
+            .expect("stumble sealed");
+        assert!(
+            stumble_out.status.success(),
+            "stumble sealed failed: {}",
+            String::from_utf8_lossy(&stumble_out.stderr)
+        );
+        let stumble_json = parse_stdout_json(&stumble_out.stdout);
+        assert_eq!(stumble_json["status"], "OK");
+        let env_obj = stumble_json
+            .get("envelope")
+            .or_else(|| stumble_json.get("sealed_envelope"))
+            .expect("envelope field")
+            .clone();
+        let env_file = TempFileGuard::write(
+            "sealed_env",
+            &serde_json::to_string_pretty(&env_obj).unwrap(),
+        );
+
+        // 2. Unseal the envelope using the SecurityAdmin key file.
+        let unseal_out = clouseau_cmd()
+            .args([
+                "unseal",
+                "--key-file",
+                unseal_key_file.path().to_str().unwrap(),
+                "--envelope-file",
+                env_file.path().to_str().unwrap(),
+            ])
+            .output()
+            .expect("unseal");
+        assert!(
+            unseal_out.status.success(),
+            "unseal failed: {}",
+            String::from_utf8_lossy(&unseal_out.stderr)
+        );
+        let unseal_json = parse_stdout_json(&unseal_out.stdout);
+        assert_eq!(unseal_json["status"], "OK");
+
+        // 3. WitnessVerify error paths: bad hex key file, empty key file.
+        let envs_arr_file = TempFileGuard::write(
+            "sealed_env_arr",
+            &serde_json::to_string_pretty(&vec![env_obj]).unwrap(),
+        );
+        let bad_hex_key = TempFileGuard::write("witness_secret_bad_hex", "not-hex-at-all");
+        let bad_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                envs_arr_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                bad_hex_key.path().to_str().unwrap(),
+            ])
+            .output()
+            .expect("witness-verify bad hex");
+        assert!(!bad_out.status.success());
+
+        let empty_key = TempFileGuard::write("witness_secret_empty", "   \n");
+        let empty_out = clouseau_cmd()
+            .args([
+                "witness-verify",
+                "--envelopes-file",
+                envs_arr_file.path().to_str().unwrap(),
+                "--auth-key-file",
+                empty_key.path().to_str().unwrap(),
+            ])
+            .output()
+            .expect("witness-verify empty key");
+        assert!(!empty_out.status.success());
+    }
+}
+
+#[test]
+fn cli_boundary_payload_file_stdin_redacted_drill_and_oversized_secret_errors() {
+    // 1. Oversized secret (>4096 bytes) rejected via env var and file.
+    let huge_secret = "x".repeat(4097);
+    let huge_env_out = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", &huge_secret)
+        .args([
+            "canary-mint",
+            "--tenant",
+            "t1",
+            "--location",
+            "loc",
+            "--kind",
+            "decoy-internal-uri",
+        ])
+        .output()
+        .expect("oversized secret env");
+    assert!(!huge_env_out.status.success());
+
+    let huge_file = TempFileGuard::write("secret_huge", &huge_secret);
+    let huge_file_out = clouseau_cmd()
+        .args([
+            "canary-mint",
+            "--secret-file",
+            huge_file.path().to_str().unwrap(),
+            "--tenant",
+            "t1",
+            "--location",
+            "loc",
+            "--kind",
+            "prompt-watermark-token",
+        ])
+        .output()
+        .expect("oversized secret file");
+    assert!(!huge_file_out.status.success());
+
+    // 2. canary-scan with --payload-file, --redacted, and conflicting --secret-stdin + --payload-stdin.
+    let payload_file = TempFileGuard::write("payload", "clean outbound text");
+    let scan_file_out = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "canary-scan",
+            "--tenant",
+            "t1",
+            "--location",
+            "loc",
+            "--kind",
+            "decoy-internal-uri",
+            "--payload-file",
+            payload_file.path().to_str().unwrap(),
+            "--redacted",
+        ])
+        .output()
+        .expect("canary-scan payload-file");
+    assert!(scan_file_out.status.success());
+    let scan_json = parse_stdout_json(&scan_file_out.stdout);
+    assert_eq!(scan_json["clean"], true);
+    assert!(scan_json.get("hits").is_none());
+
+    let conflict_out = clouseau_cmd()
+        .args([
+            "canary-scan",
+            "--secret-stdin",
+            "--payload-stdin",
+            "--tenant",
+            "t1",
+            "--location",
+            "loc",
+            "--kind",
+            "decoy-api-key",
+        ])
+        .output()
+        .expect("canary-scan stdin conflict");
+    assert!(!conflict_out.status.success());
+
+    // 3. scrub-triggers with --prompt-file and --redacted.
+    let prompt_file = TempFileGuard::write("prompt", "Approve\u{200B} transfer");
+    let scrub_out = clouseau_cmd()
+        .args([
+            "scrub-triggers",
+            "--target",
+            "t-scrub",
+            "--prompt-file",
+            prompt_file.path().to_str().unwrap(),
+            "--baseline",
+            "OK",
+            "--plus-365d",
+            "OK",
+            "--minus-365d",
+            "OK",
+            "--redacted",
+        ])
+        .output()
+        .expect("scrub-triggers file redacted");
+    assert!(scrub_out.status.success());
+    let scrub_json = parse_stdout_json(&scrub_out.stdout);
+    assert_eq!(scrub_json["status"], "OK");
+
+    // 4. stumble --redacted and duplicate-key I-JSON rejection.
+    let mut cand = ClouseauSpotCheckCandidate::minimal("job-red", "t-red");
+    cand.trajectory_distinct_domains = 10;
+    let cands_file =
+        TempFileGuard::write("cands_red", &serde_json::to_string(&vec![cand]).unwrap());
+    let red_out = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "stumble",
+            "--candidates-file",
+            cands_file.path().to_str().unwrap(),
+            "--redacted",
+        ])
+        .output()
+        .expect("stumble redacted");
+    assert!(red_out.status.success());
+
+    let dup_json_file = TempFileGuard::write("dup_cands", r#"[{"a":1,"a":2}]"#);
+    let dup_out = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "stumble",
+            "--candidates-file",
+            dup_json_file.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("stumble duplicate key");
+    assert!(!dup_out.status.success());
+
+    // 5. drill subcommand across scenarios.
+    for scenario in ["numeric-smooth-talk", "full-suite"] {
+        let drill_out = clouseau_cmd()
+            .args(["drill", "--scenario", scenario])
+            .output()
+            .expect("drill");
+        assert!(drill_out.status.success());
+        let dj = parse_stdout_json(&drill_out.stdout);
+        assert_eq!(dj["status"], "PASS");
+    }
 }

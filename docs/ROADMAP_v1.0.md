@@ -52,12 +52,13 @@ Inspector Clouseau evolves as an **independent, zero-inbound integrity witness**
 - [x] **Opt-In `clouseau-decisions` Companion Crate (`crates/clouseau-decisions/`)**: Isolated Cargo workspace adapter for calibrated `gemini-decision-1` advisory scoring (`ScoreQuestion` -> `trajectory_semantic_drift_bps`, multimodal UI/PDF provenance probes, single-pass batching `<= 1,000` questions) enforcing local canary egress blocking, reasoning-blinding pre-flight scrubbing, strict one-way escalation, and fail-safe degradation while keeping core `inspector-clouseau` 100% offline and zero-LLM; verified by Lean ↔ Rust conformance tests (`tests/lean_conformance.rs`) and an opt-in `#[ignore]` live smoke test (`tests/live_gemini_smoke.rs`).
 - [ ] **Distribution**: `crates.io` publication and prebuilt GitHub Release binaries for Linux, macOS, and Windows.
 
-### Phase 2 — Roaming Outlier & Bounded Clue-Correlation Engine + Enforced Capabilities
-*Focus: Detect slow, distributed anomalies across surfaces while enforcing strict read-only boundaries.*
+### Phase 2 — Roaming Outlier & Bounded Clue-Correlation Engine + Durable WORM WAL
+*Focus: Detect slow, distributed anomalies across surfaces while enforcing strict read-only boundaries and crash-safe WORM receipt durability.*
 
-- **Roaming Outlier Engine**: Cross-surface statistical and invariant outlier checks that roam unpredictably across state snapshots, ledgers, and dormant corners without fixed scan schedules.
-- **Bounded Clue-Correlation Engine**: Correlate weak, temporally separated clues (e.g., minor drift + repeated sleeper probes + citation anomalies) within strict bounded-memory sketches, immune to persuasion or unbounded state exhaustion (core capacity and escalation-cap invariants already formalized in `proofs/ClouseauKernel/ClueCorrelation.lean`).
-- **Enforced Read-Only Capabilities**: Pair compile-time `ClouseauMagnifyingGlass` invariants with OS/runtime-enforced read-only capability tokens and scoped read-only credentials so even a bug cannot mutate target state.
+- [x] **Roaming Outlier & Passive Sensor Engine (`src/sensor.rs`, `src/outliers.rs`)**: Zero-privilege, strictly read-only `ClueSensor`s (`FileHashDriftSensor`, `JsonlAuditTailSensor`, `CoreSecurityReconciliationSensor`) gated by `ClouseauMagnifyingGlass`, paired with pure-integer zero-ML `NumericOutlierDetector` (Median + MAD, `i128::MIN`/`i128::MAX` safe), `CardinalityBurstDetector`, and `QuietHourActivityDetector`.
+- [x] **Bounded Clue-Correlation Engine (`src/clues.rs`)**: Correlate weak, temporally separated clues in `BoundedClueWindow` and `BoundedClueGraph` with LRU node eviction, FIFO causal edges, TTL pruning, anti-distraction `per_actor_heat_cap_bps`, and a hard `>= 70%` pure unguided VRF chaos floor, matching `proofs/ClouseauKernel/ClueCorrelation.lean` theorem-for-theorem.
+- [x] **Durable Append-Only WORM WAL Store (`src/storage.rs`)**: Crash-safe `fsync`-backed `JsonlFsyncWormStore` (`WormLedgerStore` trait + `InMemoryWormStore`) with on-disk hash-chain verification (`verify_stored_chain`) and atomic monotonic delivery watermarks (`ack_up_to` / `pending_unacked`) for post-crash incident replay.
+- [ ] **OS-Enforced Read-Only Capabilities**: Pair compile-time `ClouseauMagnifyingGlass` invariants with OS/runtime-enforced read-only capability tokens and scoped read-only credentials so even a bug cannot mutate target state.
 
 ### Phase 3 — Breach-Hardened Zero-Inbound Isolation, Constant-Shape `Noise_IK` Reporting & External `clouseau-witness`
 *Focus: Defend against Tier B/C adversaries (insider kill, selective egress drop, RAM scraping).*
