@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use tokio::sync::{RwLock, watch};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -59,6 +59,23 @@ fn current_epoch_ms() -> u64 {
         .map_or(1_762_876_800_000, |d| d.as_millis() as u64)
 }
 
+fn vrf_patrol_delay_from_engine(
+    engine: &InspectorClouseauEngine,
+    step_nonce: u64,
+    config: LowVolumePatrolConfig,
+) -> u64 {
+    let head = engine.ledger().head_hash_sha256();
+    let vrf_raw_delay_ms = engine
+        .sampler()
+        .draw_stumble(head, step_nonce, current_epoch_ms(), 1)
+        .map_or(1_500, |draw| draw.next_stumble_delay_ms);
+    compute_low_volume_patrol_delay_ms(
+        vrf_raw_delay_ms,
+        config.base_delay_ms,
+        config.vrf_jitter_multiplier,
+    )
+}
+
 /// Spawns an autonomous, low-volume VRF-jittered background patrol loop on the current Tokio
 /// runtime.
 ///
@@ -79,12 +96,10 @@ where
 
     let join_handle = tokio::spawn(async move {
         let mut tick_no: u64 = 0;
-        let initial_seed = 1_500_u64.saturating_add(current_epoch_ms() % 46_001);
-        let mut sleep_ms = compute_low_volume_patrol_delay_ms(
-            initial_seed,
-            config.base_delay_ms,
-            config.vrf_jitter_multiplier,
-        );
+        let mut sleep_ms = {
+            let guard = engine.read().await;
+            vrf_patrol_delay_from_engine(&guard, 0, config)
+        };
 
         loop {
             tokio::select! {
@@ -97,7 +112,8 @@ where
                     tick_no = tick_no.saturating_add(1);
                     let candidates = candidate_provider(tick_no);
                     if candidates.is_empty() {
-                        sleep_ms = config.base_delay_ms;
+                        let guard = engine.read().await;
+                        sleep_ms = vrf_patrol_delay_from_engine(&guard, tick_no, config);
                         continue;
                     }
                     let mut guard = engine.write().await;
@@ -120,14 +136,19 @@ where
                                 sequence_no = receipt.sequence_no,
                                 surface = ?receipt.surface,
                                 verdict = ?receipt.verdict,
-                                next_sleep_ms = sleep_ms,
                                 "Inspector Clouseau background patrol tick completed"
                             );
                             drop(guard);
                             on_result(receipt, plan);
                         }
-                        Err(_) => {
-                            sleep_ms = config.base_delay_ms;
+                        Err(err) => {
+                            sleep_ms = vrf_patrol_delay_from_engine(&guard, tick_no, config);
+                            warn!(
+                                event = "clouseau_low_volume_patrol_error",
+                                tick_no = tick_no,
+                                error = %err,
+                                "Inspector Clouseau background patrol tick failed"
+                            );
                         }
                     }
                 }

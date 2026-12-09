@@ -1,14 +1,15 @@
-# Inspector Clouseau — Operations Guide & Roadmap (`v1.0`)
+# Inspector Clouseau — Operations Guide & SOTA Roadmap (`v1.0`)
 
 | Metadata Field | Value |
 | :--- | :--- |
 | **Document Version** | `v1.0` |
 | **Date** | `2026-12-09` |
-| **Target Release** | `v0.1.0` -> `v0.2.0` |
+| **Architecture** | Independent System, Shared Incident Plane |
+| **Release Track** | Phase 0 (`v0.1.1`) -> Phase 1 (`v0.2.0`) -> Phase 2 -> Phase 3 |
 
 ---
 
-## 1. Running Low-Volume Unpredictable Patrols (`v0.1.0`)
+## 1. Running Low-Volume Unpredictable Patrols (`v0.1.x`)
 
 `inspector-clouseau` supports three execution modes depending on your workload volume:
 
@@ -17,21 +18,48 @@
    - Default cadence: **30.0 to 60.6 minutes** between VRF-jittered stumbles (~1–2 random checks per hour, zero CPU while sleeping).
    - For ultra-low-volume workloads, raise `base_delay_ms` (e.g., `7_200_000` for a 2-hour floor or `10_800_000` for a 3-hour floor).
 2. **On-Demand Spot-Stumble via CLI (`cli` feature)**:
-   - Run `clouseau stumble --secret <SECRET> --candidates-file ./candidates.json` on demand or from CI/CD pipelines.
+   - Provide the master secret via `CLOUSEAU_MASTER_SECRET`, `--secret-file <PATH>`, or `--secret-stdin` (avoid passing `--secret` in `argv`):
+     ```bash
+     CLOUSEAU_MASTER_SECRET="..." clouseau stumble --candidates-file ./candidates.json
+     ```
 3. **Embedded Library Mode (`default-features = false`)**:
-   - Call `InspectorClouseauEngine::stumble_and_inspect(...)` directly inside any Rust service with zero async runtime dependencies.
+   - Call `InspectorClouseauEngine::stumble_and_inspect(...)` directly inside any Rust service with zero async runtime dependencies (Tier A defense posture).
 
 ---
 
-## 2. Planned Enhancements (`v0.2.0` Roadmap)
+## 2. Approved 4-Phase SOTA Evolution Roadmap
 
-1. **"Cato Surprise Attack" Synthetic Chaos Drills**:
-   - Add an air-gapped synthetic drill generator (`clouseau drill`) that injects controlled salami-slicing drift, tampered citations, and encoded decoy canaries into isolated mock buffers to continuously verify detection and self-healing coverage without touching production state.
-2. **OpenTelemetry / Grafana Region Annotations Exporter**:
-   - Optional feature to emit structured OTel spans and Grafana region annotations for every WORM case receipt so operators can correlate unpredictable spot-stumbles with service latency and error metrics.
-3. **High-Signal `S0` Canary Exfiltration Webhook / Alert Hook**:
-   - Keep operational `S2` drift silent via automated self-healing plans while routing `S0CriticalSafety` canary exfiltration alerts to a dedicated urgent webhook/alert sink.
-4. **Periodic 7-Day Canary Entropy Rotation**:
-   - Automatically rotate un-tripped decoy honeytokens on a configurable cadence (e.g., every 7 days) in addition to immediate rotation upon tripwire activation.
-5. **`crates.io` Publication & `v0.1.0` Release Tag**:
-   - Publish `inspector-clouseau` `v0.1.0` to `crates.io` with prebuilt GitHub Release binaries for Linux, macOS, and Windows.
+Inspector Clouseau evolves as an **independent, zero-inbound integrity witness** that shares only the canonical log and incident plane with downstream responders—never sharing fate, runtime credentials, or mutation authority with core security or monitored agents.
+
+### Phase 0 (`v0.1.1`) — Security Hardening & Verification Baseline
+*Focus: Close Tier A bypasses, eliminate timing/log side-channels, harden CLI secret handling, and establish end-to-end verification.*
+
+- **Canary-Before-Scrubbing**: Scan raw serialized `reported_agent_json` and `outbound_egress_sample` before `scrub_persuasive_prose` redacts reasoning/narrative fields.
+- **Log Redaction**: Strip `next_sleep_ms`, `next_stumble_delay_ms`, and `planted_location` from operational logs.
+- **VRF-Seeded & VRF-Jittered Patrols**: Seed initial patrol delay from the VRF sampler and use VRF-jittered fallback delays (`>= MIN_LOW_VOLUME_BASE_DELAY_MS`) on empty pools or inspection errors.
+- **Receipt & Arithmetic Integrity**: Cover all immutable fields in `ClouseauCaseFileReceipt::compute_hashes()`, embed `epoch_ms` in `ClouseauStumbleDraw`, zeroize temporary subkey buffers, cap `numeric_tolerance` via engine policy, and use overflow-free `abs_diff` (`i128::MIN` safe).
+- **Hardened CLI Secrets**: Support `CLOUSEAU_MASTER_SECRET` / `--secret-env`, `--secret-file`, and `--secret-stdin` with `Zeroizing<String>` storage; deprecate `--secret` in `argv`.
+- **Verification Suite**: Expand regression tests (canary-in-reasoning, URL-encoded/case-folded canaries, `i128::MIN` clamping, receipt tampering, Tokio paused-time patrol tests), end-to-end CLI integration tests, and runnable doctests.
+
+### Phase 1 (`v0.2.0`) — Chaos Patrol v2, Stealth Canaries, Shared Incident Sink & Cato Drills
+*Focus: Elevate operational unpredictability, decoy stealth, canonical observability, and continuous self-testing.*
+
+- **Chaos Patrol v2**: Multi-surface unpredictable walk enhancements with adaptive low-volume cadence controls and anti-correlation jitter.
+- **Stealth Canaries**: Periodic decoy entropy rotation (e.g., 7-day cadence in addition to immediate tripwire rotation) and realistic contextual honeytoken templates.
+- **Shared Canonical Log & Incident Sink**: Signed receipt emission into the shared canonical log and incident plane, with optional OpenTelemetry / Grafana region annotations, silent automated `S2` self-healing plans, and urgent `S0CriticalSafety` alert routing.
+- **"Cato Surprise Attack" Synthetic Chaos Drills**: Air-gapped synthetic drill runner (`clouseau drill`) that injects controlled salami-slicing drift, tampered citations, sleeper triggers, and encoded decoy canaries into isolated mock buffers to continuously verify detection and containment coverage.
+- **Distribution**: `crates.io` publication and prebuilt GitHub Release binaries for Linux, macOS, and Windows.
+
+### Phase 2 — Roaming Outlier & Bounded Clue-Correlation Engine + Enforced Capabilities
+*Focus: Detect slow, distributed anomalies across surfaces while enforcing strict read-only boundaries.*
+
+- **Roaming Outlier Engine**: Cross-surface statistical and invariant outlier checks that roam unpredictably across state snapshots, ledgers, and dormant corners without fixed scan schedules.
+- **Bounded Clue-Correlation Engine**: Correlate weak, temporally separated clues (e.g., minor drift + repeated sleeper probes + citation anomalies) within strict bounded-memory sketches, immune to persuasion or unbounded state exhaustion.
+- **Enforced Read-Only Capabilities**: Pair compile-time `ClouseauMagnifyingGlass` invariants with OS/runtime-enforced read-only capability tokens and scoped read-only credentials so even a bug cannot mutate target state.
+
+### Phase 3 — Breach-Hardened Zero-Inbound Isolation, Constant-Shape `Noise_IK` Reporting & External `clouseau-witness`
+*Focus: Defend against Tier B/C adversaries (insider kill, selective egress drop, RAM scraping).*
+
+- **Zero-Inbound Out-of-Process Isolation**: Run Clouseau in a dedicated, privilege-separated process/container/enclave with zero inbound listening sockets, independent secret provisioning, and zero shared fate with core security or monitored hosts.
+- **Constant-Shape Encrypted Reporting (`Noise_IK`)**: Emit fixed-size, padded `Noise_IK`-encrypted frames (blending real receipts with chaff heartbeats) to defeat traffic analysis and prevent Tier B/C adversaries from selectively dropping `S0` alerts.
+- **External `clouseau-witness` Dead-Man's Switch**: Independent external witness service that verifies signed receipt/heartbeat continuity and raises an out-of-band tamper alarm if Clouseau is killed, paused, or egress-blackholed.

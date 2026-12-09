@@ -1,4 +1,6 @@
 /target/
+/target_lanes/
+/.sccache/
 Cargo.lock
 *.log
 .DS_Store

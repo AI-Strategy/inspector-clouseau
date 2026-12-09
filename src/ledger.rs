@@ -98,6 +98,8 @@ impl ClouseauCaseFileReceipt {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn compute_hashes(
+        schema_version: &str,
+        classification: &str,
         sequence_no: u64,
         case_id: Uuid,
         inspected_at_utc: DateTime<Utc>,
@@ -105,15 +107,20 @@ impl ClouseauCaseFileReceipt {
         tenant_id: &str,
         surface: ClouseauInspectionSurface,
         vrf_proof_hex: &str,
+        next_stumble_delay_ms: u64,
+        mutation_authority_disabled: bool,
         reasoning_bytes_discarded: usize,
         verdict: ClouseauVerdict,
         discrepancies: &[ClouseauDiscrepancy],
+        escalation_alert: Option<&ClouseauAlert>,
         previous_receipt_hash_sha256: &str,
     ) -> (String, String) {
         let discrepancies_canonical =
             serde_json::to_string(discrepancies).unwrap_or_else(|_| "[]".to_string());
+        let alert_canonical =
+            serde_json::to_string(&escalation_alert).unwrap_or_else(|_| "null".to_string());
         let preimage = format!(
-            "INSPECTOR_CLOUSEAU_CASE_V1|seq={sequence_no}|case={case_id}|ts={}|target={target_id}|tenant={tenant_id}|surface={surface:?}|vrf={vrf_proof_hex}|scrubbed={reasoning_bytes_discarded}|verdict={verdict:?}|disc={discrepancies_canonical}|prev={previous_receipt_hash_sha256}",
+            "INSPECTOR_CLOUSEAU_CASE_V2|schema={schema_version}|class={classification}|seq={sequence_no}|case={case_id}|ts={}|target={target_id}|tenant={tenant_id}|surface={surface:?}|vrf={vrf_proof_hex}|delay_ms={next_stumble_delay_ms}|ro={mutation_authority_disabled}|scrubbed={reasoning_bytes_discarded}|verdict={verdict:?}|disc={discrepancies_canonical}|alert={alert_canonical}|prev={previous_receipt_hash_sha256}",
             inspected_at_utc.to_rfc3339()
         );
         let mut sha = Sha256::new();
@@ -127,6 +134,8 @@ impl ClouseauCaseFileReceipt {
     #[must_use]
     pub fn verify_integrity(&self) -> bool {
         let (expected_sha, expected_b3) = Self::compute_hashes(
+            &self.schema_version,
+            &self.classification,
             self.sequence_no,
             self.case_id,
             self.inspected_at_utc,
@@ -134,9 +143,12 @@ impl ClouseauCaseFileReceipt {
             &self.tenant_id,
             self.surface,
             &self.vrf_proof_hex,
+            self.next_stumble_delay_ms,
+            self.mutation_authority_disabled,
             self.reasoning_bytes_discarded,
             self.verdict,
             &self.discrepancies,
+            self.escalation_alert.as_ref(),
             &self.previous_receipt_hash_sha256,
         );
         self.mutation_authority_disabled
@@ -219,7 +231,13 @@ impl ClouseauCaseLedger {
             &discrepancies,
         );
 
+        let schema_version = "1.0".to_string();
+        let classification = "SECURITY_ADMIN_ONLY".to_string();
+        let mutation_authority_disabled = true;
+
         let (receipt_hash_sha256, receipt_hash_blake3) = ClouseauCaseFileReceipt::compute_hashes(
+            &schema_version,
+            &classification,
             sequence_no,
             case_id,
             inspected_at_utc,
@@ -227,15 +245,18 @@ impl ClouseauCaseLedger {
             &tenant_id,
             draw.selected_surface,
             &draw.vrf_proof_hex,
+            draw.next_stumble_delay_ms,
+            mutation_authority_disabled,
             reasoning_bytes_discarded,
             verdict,
             &discrepancies,
+            escalation_alert.as_ref(),
             &prev_hash,
         );
 
         let receipt = ClouseauCaseFileReceipt {
-            schema_version: "1.0".to_string(),
-            classification: "SECURITY_ADMIN_ONLY".to_string(),
+            schema_version,
+            classification,
             sequence_no,
             case_id,
             inspected_at_utc,
@@ -244,7 +265,7 @@ impl ClouseauCaseLedger {
             surface: draw.selected_surface,
             vrf_proof_hex: draw.vrf_proof_hex.clone(),
             next_stumble_delay_ms: draw.next_stumble_delay_ms,
-            mutation_authority_disabled: true,
+            mutation_authority_disabled,
             reasoning_bytes_discarded,
             verdict,
             discrepancies: discrepancies.clone(),

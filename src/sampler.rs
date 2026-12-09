@@ -5,7 +5,7 @@
 //! security auditors to deterministically replay and verify any historical draw using the keyed
 //! HMAC-SHA256 VRF proof.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -69,6 +69,7 @@ impl ClouseauInspectionSurface {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClouseauStumbleDraw {
     pub step_nonce: u64,
+    pub epoch_ms: u64,
     pub ledger_head_hash: String,
     pub selected_surface: ClouseauInspectionSurface,
     pub selected_candidate_index: usize,
@@ -116,13 +117,17 @@ impl KeyedDrunkenWalkSampler {
             return Err(ClouseauError::WeakOrZeroSecretKey);
         }
         use sha2::Digest;
+        use zeroize::Zeroize;
         let mut hasher = Sha256::new();
         hasher.update(b"INSPECTOR_CLOUSEAU_DRUNKEN_WALK_KEY_V1|");
         hasher.update(raw_secret);
-        let digest = hasher.finalize();
+        let mut digest = hasher.finalize();
         let mut key = [0u8; 32];
         key.copy_from_slice(&digest);
-        Self::new(key)
+        digest.as_mut_slice().zeroize();
+        let result = Self::new(key);
+        key.zeroize();
+        result
     }
 
     /// Deterministically computes an unpredictable spot-inspection draw for `(ledger_head_hash,
@@ -176,6 +181,7 @@ impl KeyedDrunkenWalkSampler {
 
         Ok(ClouseauStumbleDraw {
             step_nonce,
+            epoch_ms,
             ledger_head_hash: trimmed_head.to_string(),
             selected_surface,
             selected_candidate_index,
@@ -204,6 +210,7 @@ impl KeyedDrunkenWalkSampler {
             .ct_eq(draw.vrf_proof_hex.as_bytes())
             .into();
         Ok(proof_matches
+            && draw.epoch_ms == epoch_ms
             && expected.selected_surface == draw.selected_surface
             && expected.selected_candidate_index == draw.selected_candidate_index
             && expected.next_stumble_delay_ms == draw.next_stumble_delay_ms)

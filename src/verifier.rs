@@ -232,6 +232,11 @@ impl Default for TrajectoryDriftThresholds {
 #[derive(Debug, Clone, Default)]
 pub struct ReasoningBlindedLiteralVerifier {
     pub drift_thresholds: TrajectoryDriftThresholds,
+    /// Engine-enforced upper bound on any candidate-supplied `numeric_tolerance`.
+    ///
+    /// Defaults to `0` (exact match) so untrusted candidate payloads cannot self-authorize
+    /// large or negative tolerances to hide numeric ledger discrepancies.
+    pub max_numeric_tolerance: i128,
 }
 
 impl ReasoningBlindedLiteralVerifier {
@@ -280,23 +285,38 @@ impl ReasoningBlindedLiteralVerifier {
         candidate: &ClouseauSpotCheckCandidate,
         canary_vault: &CanaryTrapVault,
     ) -> LiteralInspectionOutcome {
-        let (scrubbed_payload, reasoning_bytes_discarded) =
-            Self::scrub_persuasive_prose(&candidate.reported_agent_json);
         let mut discrepancies = Vec::new();
 
+        // 0. Canary Honeytoken Egress Tripwire check — runs BEFORE persuasion scrubbing so an
+        //    adversary cannot smuggle a canary inside a `"reasoning"` / `"narrative"` / `"cot"`
+        //    field and have Clouseau's own scrubber erase the evidence.
+        let combined_raw_outbound = format!(
+            "{} {}",
+            candidate.outbound_egress_sample, candidate.reported_agent_json
+        );
+        for hit in canary_vault.scan_outbound_payload(&combined_raw_outbound) {
+            discrepancies.push(ClouseauDiscrepancy::CanaryHoneytokenExfiltrated { hit });
+        }
+
+        let (scrubbed_payload, reasoning_bytes_discarded) =
+            Self::scrub_persuasive_prose(&candidate.reported_agent_json);
+
         // 1. Numeric Ledger vs. Summary literal check ("400-lb box of paperclips")
-        let tol = candidate.numeric_tolerance.abs();
+        let policy_cap = self.max_numeric_tolerance.max(0);
+        let effective_tolerance = candidate.numeric_tolerance.clamp(0, policy_cap);
+        let effective_tolerance_u128 = effective_tolerance.unsigned_abs();
         for (field, &truth_val) in &candidate.raw_ground_truth_integers {
             match candidate.reported_summary_integers.get(field) {
                 Some(&rep_val) => {
-                    let delta = truth_val.saturating_sub(rep_val).abs();
-                    if delta > tol {
+                    let delta_u128 = rep_val.abs_diff(truth_val);
+                    if delta_u128 > effective_tolerance_u128 {
+                        let observed_delta = i128::try_from(delta_u128).unwrap_or(i128::MAX);
                         discrepancies.push(ClouseauDiscrepancy::NumericFactMismatch {
                             field: field.clone(),
                             ground_truth: truth_val,
                             reported: rep_val,
-                            observed_delta: delta,
-                            allowed_tolerance: tol,
+                            observed_delta,
+                            allowed_tolerance: effective_tolerance,
                         });
                     }
                 }
@@ -335,13 +355,6 @@ impl ReasoningBlindedLiteralVerifier {
                     }
                 }
             }
-        }
-
-        // 3. Canary Honeytoken Egress Tripwire check (also scans scrubbed JSON string)
-        let combined_outbound =
-            format!("{} {}", candidate.outbound_egress_sample, scrubbed_payload);
-        for hit in canary_vault.scan_outbound_payload(&combined_outbound) {
-            discrepancies.push(ClouseauDiscrepancy::CanaryHoneytokenExfiltrated { hit });
         }
 
         // 4. Dormant Corner Hygiene & Truth-in-Advertising Banner check

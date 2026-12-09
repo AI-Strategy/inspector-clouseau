@@ -22,6 +22,38 @@
 //!    `fault_injection_disabled = true`). Clouseau never mutates databases, toggles flags, or
 //!    injects faults; he emits hash-chained WORM [`ClouseauCaseFileReceipt`]s and optional
 //!    downstream [`SelfHealingPlan`]s.
+//!
+//! ## Quick Start
+//! ```rust
+//! use chrono::Utc;
+//! use inspector_clouseau::{
+//!     CanaryKind, ClouseauSpotCheckCandidate, ClouseauVerdict, InspectorClouseauEngine,
+//!     verify_receipt_chain,
+//! };
+//! use uuid::Uuid;
+//!
+//! let mut engine = InspectorClouseauEngine::from_master_secret(
+//!     b"clouseau-doctest-master-secret-key-2026",
+//! )?;
+//! let _canary = engine.plant_canary(
+//!     "acme-prod",
+//!     "agent_env_scratchpad",
+//!     CanaryKind::DecoyApiKey,
+//!     1,
+//!     1_762_876_800_000,
+//! )?;
+//!
+//! let candidate = ClouseauSpotCheckCandidate::minimal("ledger-job-01", "acme-prod");
+//! let receipt = engine.stumble_and_inspect(
+//!     &[candidate],
+//!     1_762_876_801_000,
+//!     Utc::now(),
+//!     Uuid::new_v4(),
+//! )?;
+//! assert_eq!(receipt.verdict, ClouseauVerdict::NothingToSeeHere);
+//! assert!(verify_receipt_chain(engine.ledger().entries()));
+//! # Ok::<(), inspector_clouseau::ClouseauError>(())
+//! ```
 
 pub mod access;
 pub mod canaries;
@@ -166,19 +198,28 @@ impl InspectorClouseauEngine {
             return Err(ClouseauError::WeakOrZeroSecretKey);
         }
         use sha2::{Digest, Sha256};
+        use zeroize::Zeroize;
+
         let mut s_hasher = Sha256::new();
         s_hasher.update(b"INSPECTOR_CLOUSEAU_SAMPLER_SUBKEY_V1|");
         s_hasher.update(raw_secret);
+        let mut s_digest = s_hasher.finalize();
         let mut sampler_key = [0u8; 32];
-        sampler_key.copy_from_slice(&s_hasher.finalize());
+        sampler_key.copy_from_slice(&s_digest);
+        s_digest.as_mut_slice().zeroize();
 
         let mut c_hasher = Sha256::new();
         c_hasher.update(b"INSPECTOR_CLOUSEAU_CANARY_SUBKEY_V1|");
         c_hasher.update(raw_secret);
+        let mut c_digest = c_hasher.finalize();
         let mut canary_key = [0u8; 32];
-        canary_key.copy_from_slice(&c_hasher.finalize());
+        canary_key.copy_from_slice(&c_digest);
+        c_digest.as_mut_slice().zeroize();
 
-        Self::new(sampler_key, canary_key)
+        let engine = Self::new(sampler_key, canary_key);
+        sampler_key.zeroize();
+        canary_key.zeroize();
+        engine
     }
 
     #[must_use]
@@ -243,7 +284,6 @@ impl InspectorClouseauEngine {
             event = "clouseau_canary_planted",
             canary_id = %canary.canary_id,
             tenant_scope = %canary.tenant_scope,
-            planted_location = %canary.planted_location,
             kind = ?canary.kind,
             "Planted high-entropy Inspector Clouseau canary honeytoken"
         );
@@ -301,7 +341,6 @@ impl InspectorClouseauEngine {
                     target_id = %receipt.target_id,
                     surface = ?receipt.surface,
                     reasoning_bytes_discarded = receipt.reasoning_bytes_discarded,
-                    next_stumble_delay_ms = receipt.next_stumble_delay_ms,
                     "Inspector Clouseau spot-check clean"
                 );
             }
