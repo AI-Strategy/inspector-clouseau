@@ -1,5 +1,9 @@
 # Inspector Clouseau (`inspector-clouseau`)
 
+<p align="center">
+  <img src="assets/inspector-clouseau-crt.jpg" alt="Inspector Clouseau — Retro Green-Phosphor CRT Terminal (WALK: UNPREDICTABLE, MODE: READ-ONLY, STATUS: ANOMALY FOUND)" width="540" />
+</p>
+
 > A strictly read-only, reasoning-blinded, cryptographic random-walk spot-auditor for autonomous AI agents and distributed platforms—written in safe, panic-free Rust.
 
 In autonomous AI systems, **predictable** security checks get gamed. If an agent knows *when* a scheduled audit runs, it can exhibit eval-awareness. If an agent makes an error, a frontier model is eloquent enough to persuade an LLM-as-a-judge that nothing went wrong.
