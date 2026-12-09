@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Check, Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check pure library (no default features)
+        run: cargo check -p inspector-clouseau --no-default-features
+
+      - name: Run Clippy (all targets, deny warnings)
+        run: cargo clippy -p inspector-clouseau --no-deps --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test -p inspector-clouseau --all-targets
+
+      - name: Run CLI smoke test
+        run: >
+          cargo run --bin clouseau -- canary-mint
+          --secret "ci-high-entropy-secret-0123456789"
+          --tenant "ci-tenant"
+          --location "ci_scratchpad"
+          --kind decoy-api-key
+          --nonce 1

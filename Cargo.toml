@@ -1,0 +1,47 @@
+[package]
+name = "inspector-clouseau"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Strictly read-only, reasoning-blinded, cryptographic random-walk AI & platform spot-auditor with canary honeytoken tripwires and tamper-evident WORM receipts."
+readme = "README.md"
+keywords = ["ai-security", "auditor", "honeytoken", "canary", "governance"]
+categories = ["cryptography", "security", "development-tools"]
+
+[features]
+default = ["cli", "async-patrol"]
+cli = ["dep:clap"]
+async-patrol = ["dep:tokio"]
+
+[[bin]]
+name = "clouseau"
+path = "src/bin/clouseau.rs"
+required-features = ["cli"]
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync"], optional = true }
+tracing = "0.1"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
