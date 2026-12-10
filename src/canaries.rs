@@ -887,6 +887,7 @@ fn extract_decoded_base64_candidates(payload: &str) -> Vec<Vec<u8>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

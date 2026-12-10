@@ -1154,8 +1154,16 @@ fn cli_boundary_payload_file_stdin_redacted_drill_and_oversized_secret_errors() 
         .expect("stumble duplicate key");
     assert!(!dup_out.status.success());
 
-    // 5. drill subcommand across scenarios.
-    for scenario in ["numeric-smooth-talk", "full-suite"] {
+    // 5. drill subcommand across all scenarios.
+    for scenario in [
+        "numeric-smooth-talk",
+        "phantom-and-tampered-citation",
+        "canary-exfiltration-smuggling",
+        "dishonest-live-banner-and-dormant-grant",
+        "trajectory-salami-drift",
+        "unicode-sleeper-date-shift",
+        "full-suite",
+    ] {
         let drill_out = clouseau_cmd()
             .args(["drill", "--scenario", scenario])
             .output()
@@ -1164,4 +1172,162 @@ fn cli_boundary_payload_file_stdin_redacted_drill_and_oversized_secret_errors() 
         let dj = parse_stdout_json(&drill_out.stdout);
         assert_eq!(dj["status"], "PASS");
     }
+
+    // 6. Secret input edge errors: empty default env, unset/empty/oversized --secret-env,
+    //    empty secret file, missing secret file.
+    for args_and_env in [
+        (
+            vec![
+                "canary-mint",
+                "--tenant",
+                "t",
+                "--location",
+                "l",
+                "--kind",
+                "decoy-api-key",
+            ],
+            Some(("CLOUSEAU_MASTER_SECRET", "   ")),
+        ),
+        (
+            vec![
+                "canary-mint",
+                "--secret-env",
+                "CLOUSEAU_UNSET_VAR_XYZ",
+                "--tenant",
+                "t",
+                "--location",
+                "l",
+                "--kind",
+                "decoy-api-key",
+            ],
+            None,
+        ),
+        (
+            vec![
+                "canary-mint",
+                "--secret-env",
+                "CLOUSEAU_EMPTY_VAR_XYZ",
+                "--tenant",
+                "t",
+                "--location",
+                "l",
+                "--kind",
+                "decoy-api-key",
+            ],
+            Some(("CLOUSEAU_EMPTY_VAR_XYZ", "   ")),
+        ),
+        (
+            vec![
+                "canary-mint",
+                "--secret-env",
+                "CLOUSEAU_HUGE_VAR_XYZ",
+                "--tenant",
+                "t",
+                "--location",
+                "l",
+                "--kind",
+                "decoy-api-key",
+            ],
+            Some(("CLOUSEAU_HUGE_VAR_XYZ", huge_secret.as_str())),
+        ),
+        (
+            vec![
+                "canary-mint",
+                "--secret-file",
+                "nonexistent_clouseau_secret_file_xyz.tmp",
+                "--tenant",
+                "t",
+                "--location",
+                "l",
+                "--kind",
+                "decoy-api-key",
+            ],
+            None,
+        ),
+    ] {
+        let mut cmd = clouseau_cmd();
+        cmd.args(&args_and_env.0);
+        if let Some((k, v)) = args_and_env.1 {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("secret error case");
+        assert!(!out.status.success());
+    }
+
+    let empty_secret_file = TempFileGuard::write("secret_empty", "   \n");
+    let empty_sec_out = clouseau_cmd()
+        .args([
+            "canary-mint",
+            "--secret-file",
+            empty_secret_file.path().to_str().unwrap(),
+            "--tenant",
+            "t",
+            "--location",
+            "l",
+            "--kind",
+            "decoy-api-key",
+        ])
+        .output()
+        .expect("empty secret file");
+    assert!(!empty_sec_out.status.success());
+
+    // 7. resolve_text_input: missing input, conflicting input, and --payload-stdin success.
+    let missing_in = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "canary-scan",
+            "--tenant",
+            "t",
+            "--location",
+            "l",
+            "--kind",
+            "decoy-api-key",
+        ])
+        .output()
+        .expect("missing payload");
+    assert!(!missing_in.status.success());
+
+    let conflict_in = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "canary-scan",
+            "--tenant",
+            "t",
+            "--location",
+            "l",
+            "--kind",
+            "decoy-api-key",
+            "--payload",
+            "inline",
+            "--payload-file",
+            payload_file.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("conflicting payload");
+    assert!(!conflict_in.status.success());
+
+    let mut stdin_child = clouseau_cmd()
+        .env("CLOUSEAU_MASTER_SECRET", TEST_MASTER_SECRET)
+        .args([
+            "canary-scan",
+            "--tenant",
+            "t",
+            "--location",
+            "l",
+            "--kind",
+            "decoy-api-key",
+            "--payload-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn payload-stdin");
+    {
+        let stdin = stdin_child.stdin.as_mut().expect("stdin");
+        writeln!(stdin, "clean stdin payload").expect("write stdin");
+    }
+    let stdin_out = stdin_child.wait_with_output().expect("wait stdin");
+    assert!(stdin_out.status.success());
+    assert_eq!(parse_stdout_json(&stdin_out.stdout)["clean"], true);
 }
