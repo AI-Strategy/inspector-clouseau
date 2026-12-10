@@ -9,7 +9,7 @@ This matrix maps `inspector-clouseau` and `clouseau-decisions` threat classes, c
 | **Tier 1: Cryptographic & Security Kernel** | `access.rs`, `unicode_norm.rs`, `canaries.rs`, `envelope.rs`, `signing.rs`, `merkle.rs`, `json_strict.rs`, `canonical.rs`, `ledger.rs`, `clouseau-decisions/src/{sanitize,bridge}.rs` | ≥ 95% | ≥ 92% |
 | **Tier 2: Audit Engine & Protocol** | `lib.rs`, `patrol.rs`, `verifier.rs`, `responder.rs`, `sampler.rs`, `reporting.rs`, `drill.rs`, `incident.rs`, `clouseau-decisions/src/{probe,protocol,client}.rs` | ≥ 90% | ≥ 87% |
 | **Tier 3: CLI Entrypoint** | `src/bin/clouseau.rs` | ≥ 85% | ≥ 80% |
-| **Workspace CI Gate** | All `src/` and `crates/*/src/` | ≥ 90% (ratchet to 92%) | — |
+| **Workspace CI Gate** | All `src/` and `crates/*/src/` | ≥ 88% enforced in CI (currently **89.35%**, ratcheting to 92%) | — |
 
 ## Numbered Red-Team Regression Matrix (`RT-01`–`RT-12`)
 

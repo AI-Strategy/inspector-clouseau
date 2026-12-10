@@ -83,8 +83,8 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
 
-      - name: Run workspace coverage gate (>= 85% lines)
-        run: cargo llvm-cov --workspace --all-features --fail-under-lines 85
+      - name: Run workspace coverage gate (>= 88% lines)
+        run: cargo llvm-cov --workspace --all-features --fail-under-lines 88
 
   lean-proofs:
     name: Lean 4 Formal Security Kernel (proofs/)
