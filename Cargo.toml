@@ -68,5 +68,5 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace]
-members = [".", "crates/clouseau-decisions"]
+members = [".", "crates/clouseau-decisions", "crates/clouseau-mcp"]
 resolver = "3"

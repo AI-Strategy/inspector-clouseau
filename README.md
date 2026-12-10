@@ -185,6 +185,21 @@ clouseau witness-verify \
 
 ---
 
+## MCP Server (`clouseau-mcp`)
+
+Other applications (Claude Desktop, Cursor, Antigravity, VS Code, or custom orchestrators) can call Inspector Clouseau via the opt-in companion crate `crates/clouseau-mcp`:
+
+- **Stdio-Only JSON-RPC 2.0**: Zero inbound listening sockets, preserving `SECURITY.md`'s no-inbound-network invariant.
+- **Interception-Safe Defaults**: Exposes read-only audit tools (`clouseau_status`, `clouseau_scrub_triggers`, `clouseau_canary_scan`, `clouseau_stumble`, `clouseau_verify_ledger`, `clouseau_witness_verify`, `clouseau_drill`) with redacted output by default. `clouseau_canary_mint` is hidden unless explicitly enabled with `--allow-canary-mint`, and `unseal` remains offline-only.
+
+```bash
+cargo build --release -p clouseau-mcp
+```
+
+See [`docs/MCP_SERVER.md`](docs/MCP_SERVER.md) for the full tool catalog, security rationale, and MCP client configuration examples.
+
+---
+
 ## Security & Engineering Invariants
 
 - **`#![forbid(unsafe_code)]`**: 100% safe Rust.
